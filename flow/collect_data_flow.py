@@ -7,6 +7,7 @@ import time
 import logging
 
 log_file = 'log/data_collection.log'
+os.makedirs(os.path.dirname(log_file), exist_ok=True)
 # Configure logger
 logging.basicConfig(
     level=logging.INFO,

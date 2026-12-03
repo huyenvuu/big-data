@@ -1,9 +1,13 @@
-import requests
 import json
+import os
 import sys
 
+import requests
 
-API_KEY = "436ab0c1e41f8eb5624d87f45ac6946d"
+
+API_KEY = os.getenv("AVIATIONSTACK_API_KEY")
+if not API_KEY:
+    sys.exit("Missing environment variable: AVIATIONSTACK_API_KEY")
 BASE_URL = "http://api.aviationstack.com/v1/flights"
 
 # Define parameters

@@ -1,6 +1,89 @@
-CancellationCode,cancellation_reason,cancellation_count,percentage
-,Unknown,1424782,48.66
-B,Weather,628253,21.46
-A,Carrier,588043,20.08
-C,National Air System,285788,9.76
-D,Security,921,0.03
+Year,CancellationCode,cancellation_reason,cancellation_count
+2003,A,Carrier,22402
+2003,B,Weather,16486
+2003,C,National Air System,13852
+2003,D,Security,186
+2004,A,Carrier,59352
+2004,B,Weather,44558
+2004,C,National Air System,23732
+2004,D,Security,115
+2005,A,Carrier,59350
+2005,B,Weather,51204
+2005,C,National Air System,23084
+2005,D,Security,92
+2006,A,Carrier,55655
+2006,B,Weather,37913
+2006,C,National Air System,28209
+2006,D,Security,157
+2007,A,Carrier,66801
+2007,B,Weather,61974
+2007,C,National Air System,31995
+2007,D,Security,39
+2008,A,Carrier,54330
+2008,B,Weather,54900
+2008,C,National Air System,28190
+2008,D,Security,12
+2009,A,Carrier,36364
+2009,B,Weather,37680
+2009,C,National Air System,15313
+2009,D,Security,20
+2010,A,Carrier,42156
+2010,B,Weather,56507
+2010,C,National Air System,14553
+2010,D,Security,39
+2011,A,Carrier,43611
+2011,B,Weather,53529
+2011,C,National Air System,18815
+2011,D,Security,23
+2012,A,Carrier,30291
+2012,B,Weather,33611
+2012,C,National Air System,14939
+2012,D,Security,21
+2013,A,Carrier,33886
+2013,B,Weather,40363
+2013,C,National Air System,21581
+2013,D,Security,182
+2014,A,Carrier,36422
+2014,B,Weather,61239
+2014,C,National Air System,29313
+2014,D,Security,10
+2015,A,Carrier,25262
+2015,B,Weather,48851
+2015,C,National Air System,15749
+2015,D,Security,22
+2016,A,Carrier,20279
+2016,B,Weather,34465
+2016,C,National Air System,11091
+2016,D,Security,26
+2017,A,Carrier,18602
+2017,B,Weather,48459
+2017,C,National Air System,15313
+2017,D,Security,319
+2018,A,Carrier,29454
+2018,B,Weather,61969
+2018,C,National Air System,25072
+2018,D,Security,44
+2019,A,Carrier,37854
+2019,B,Weather,72277
+2019,C,National Air System,24775
+2019,D,Security,19
+2020,A,Carrier,19008
+2020,B,Weather,20424
+2020,C,National Air System,4413
+2020,D,Security,237189
+2021,A,Carrier,40768
+2021,B,Weather,53820
+2021,C,National Air System,7622
+2021,D,Security,850
+2022,A,Carrier,71780
+2022,B,Weather,93013
+2022,C,National Air System,15469
+2022,D,Security,1024
+2023,A,Carrier,25336
+2023,B,Weather,47923
+2023,C,National Air System,14472
+2023,D,Security,212
+2024,A,Carrier,30926
+2024,B,Weather,53605
+2024,C,National Air System,11780
+2024,D,Security,4

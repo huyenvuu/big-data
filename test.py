@@ -22,6 +22,7 @@ def run_in_memory_tests():
         T.StructField("DepTime", T.IntegerType()),
         T.StructField("ArrTime", T.IntegerType()),
         T.StructField("Cancelled", T.IntegerType()),
+        T.StructField("Diverted", T.IntegerType()),
         T.StructField("CancellationCode", T.StringType()),
         T.StructField("Reporting_Airline", T.StringType()),
         T.StructField("DOT_ID_Reporting_Airline", T.IntegerType()),
@@ -29,11 +30,11 @@ def run_in_memory_tests():
 
     data = [
         # valid row
-        ("2021-01-01", 2021, 1, 1, 1, 5, "AA", "100", 12478, 12892, 700, 900, 0, None, "American Airlines", 19805),
+        ("2021-01-01", 2021, 1, 1, 1, 5, "AA", "100", 12478, 12892, 700, 900, 0, 0, None, "American Airlines", 19805),
         # cancelled row with valid code
-        ("2021-01-02", 2021, 1, 1, 2, 6, "DL", "200", 12479, 12893, None, None, 1, "A", "Delta", 19791),
+        ("2021-01-02", 2021, 1, 1, 2, 6, "DL", "200", 12479, 12893, None, None, 1, 0, "A", "Delta", 19791),
         # invalid row: missing FlightDate (should be filtered out)
-        (None, 2021, 1, 1, 3, 7, "UA", "300", 12480, 12894, 800, 1000, 0, None, "United", 19805),
+        (None, 2021, 1, 1, 3, 7, "UA", "300", 12480, 12894, 800, 1000, 0, 0, None, "United", 19805),
     ]
 
     df = spark.createDataFrame(data, schema=schema)

@@ -117,8 +117,8 @@ def main():
     import argparse
     
     parser = argparse.ArgumentParser(description='Delete BigQuery dataset and tables')
-    parser.add_argument('--project-id', default=os.environ.get("GCP_PROJECT_ID", "double-arbor-475907-s5"),
-                        help='GCP project ID')
+    parser.add_argument('--project-id', default=os.environ.get("GCP_PROJECT_ID"),
+                        required=not os.environ.get("GCP_PROJECT_ID"), help='GCP project ID')
     parser.add_argument('--dataset-id', default='aero_dataset',
                         help='BigQuery dataset ID to delete')
     parser.add_argument('--table-id', default=None,

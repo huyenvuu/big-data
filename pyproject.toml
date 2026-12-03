@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = "==3.10.18"
 dependencies = [
     "confluent-kafka==2.12.0",
+    "db-dtypes>=1.4.0",
     "docker==7.1.0",
     "google-cloud-bigquery==3.40.0",
     "google-cloud-storage==3.4.1",
@@ -16,11 +17,12 @@ dependencies = [
     "prefect==3.4.24",
     "prefect-shell==0.3.1",
     "pyspark==3.5.4",
+    "python-dotenv==1.1.1",
     "pyarrow==14.0.1",
     "pyyaml==6.0.3",
     "requests==2.32.5",
     "seaborn==0.13.2",
-    "fastapi>=0.119.1",
+    "fastapi>=0.119.1,<0.120",  # newer releases break the Prefect 3.4.24 server
     "numpy<2.0",
     "beautifulsoup4>=4.14.3",
     "uvicorn>=0.40.0",

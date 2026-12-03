@@ -1,0 +1,57 @@
+# The speed layer on the VM, layered on top of docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.app.yml up -d --build
+# Settings come from .env next to this file (see .env.example).
+services:
+  zookeeper:
+    restart: unless-stopped
+
+  kafka:
+    restart: unless-stopped
+
+  topic-init:
+    image: confluentinc/cp-kafka:7.4.0
+    depends_on:
+      - kafka
+    restart: "no"
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        for attempt in $$(seq 1 30); do
+          kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists \
+            --topic aviation.flights --partitions 1 --replication-factor 1 && exit 0
+          sleep 5
+        done
+        exit 1
+
+  consumer:
+    build: .
+    image: aero-speed:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    depends_on:
+      topic-init:
+        condition: service_completed_successfully
+    volumes:
+      - spark-checkpoints:/tmp/checkpoints
+      - ivy-cache:/root/.ivy2
+    ports:
+      - "127.0.0.1:4040:4040"
+
+  producer:
+    image: aero-speed:latest
+    # Built by the consumer service
+    pull_policy: never
+    restart: unless-stopped
+    command: ["python", "-u", "producer.py"]
+    env_file: .env
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    depends_on:
+      topic-init:
+        condition: service_completed_successfully
+
+volumes:
+  spark-checkpoints:
+  ivy-cache:

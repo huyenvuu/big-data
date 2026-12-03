@@ -23,6 +23,21 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Colour-vision-safe categorical order; always assigned from the first slot
+SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac"]
+CHART_STYLE = {
+    "font.size": 10,
+    "text.color": "#191919",
+    "axes.labelcolor": "#666666",
+    "xtick.color": "#666666",
+    "ytick.color": "#666666",
+    "axes.edgecolor": "#c2c2c2",
+    "grid.color": "#e7e7e7",
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "axes.spines.left": False,
+}
+
 
 class FlightAnalytics:
     """Analytics and visualization for historical flight data"""
@@ -51,8 +66,7 @@ class FlightAnalytics:
         
         # Set visualization style
         sns.set_style("whitegrid")
-        plt.rcParams['figure.figsize'] = (14, 8)
-        plt.rcParams['font.size'] = 10
+        plt.rcParams.update(CHART_STYLE)
         
         logger.info(f"Analytics initialized for {self.table_ref}")
     
@@ -84,475 +98,310 @@ class FlightAnalytics:
             logger.error(f"Error getting table info: {e}")
             return {}
     
-    def query_delays_by_year(self) -> pd.DataFrame:
-        """
-        Query: Average delays by year
-        
-        Returns:
-            DataFrame with delay statistics by year
-        """
-        query = f"""
-        SELECT
-            Year,
+    def _run(self, query: str, label: str) -> pd.DataFrame:
+        """Run a query and return an empty frame if it fails"""
+        try:
+            df = self.bq_client.query(query).to_dataframe()
+            logger.info(f"Retrieved {label}: {len(df)} rows")
+            return df
+        except Exception as e:
+            logger.error(f"Error querying {label}: {e}")
+            return pd.DataFrame()
+
+    # Shared by every grouped query, so the metrics mean the same thing everywhere.
+    # Delay rates use departed flights only (DepDel15 is null for cancelled ones).
+    METRICS = """
             COUNT(*) as total_flights,
+            COUNT(*) * 1.0 / COUNT(DISTINCT FlightDate) as flights_per_day,
             AVG(DepDelay) as avg_departure_delay,
             AVG(ArrDelay) as avg_arrival_delay,
-            AVG(CarrierDelay) as avg_carrier_delay,
-            AVG(WeatherDelay) as avg_weather_delay,
-            AVG(NASDelay) as avg_nas_delay,
-            AVG(SecurityDelay) as avg_security_delay,
-            AVG(LateAircraftDelay) as avg_late_aircraft_delay,
+            100 * AVG(DepDel15) as delay_rate_15min,
             SUM(CASE WHEN Cancelled = 1 THEN 1 ELSE 0 END) as cancelled_flights,
-            SUM(CASE WHEN DepDel15 = 1 THEN 1 ELSE 0 END) as delayed_flights_15min
+            100.0 * SUM(CASE WHEN Cancelled = 1 THEN 1 ELSE 0 END) / COUNT(*) as cancellation_rate
+    """
+
+    def query_delays_by_year(self) -> pd.DataFrame:
+        """
+        Query: Delays by year
+
+        The cause columns are total minutes. BTS records causes only for flights
+        that arrived 15 or more minutes late, from June 2003 on.
+        """
+        return self._run(f"""
+        SELECT
+            Year,
+            {self.METRICS},
+            SUM(CASE WHEN DepDel15 = 1 THEN 1 ELSE 0 END) as delayed_flights_15min,
+            SUM(CarrierDelay) as carrier_delay_minutes,
+            SUM(WeatherDelay) as weather_delay_minutes,
+            SUM(NASDelay) as nas_delay_minutes,
+            SUM(SecurityDelay) as security_delay_minutes,
+            SUM(LateAircraftDelay) as late_aircraft_delay_minutes
         FROM `{self.table_ref}`
         WHERE Year IS NOT NULL
         GROUP BY Year
         ORDER BY Year
-        """
-        
-        try:
-            df = self.bq_client.query(query).to_dataframe()
-            logger.info(f"Retrieved delay data by year: {len(df)} years")
-            return df
-        except Exception as e:
-            logger.error(f"Error querying delays by year: {e}")
-            return pd.DataFrame()
-    
+        """, "delays by year")
+
     def query_top_airlines_by_delays(self, limit: int = 20) -> pd.DataFrame:
-        """
-        Query: Top airlines by average delays and flight volume
-        
-        Args:
-            limit: Number of airlines to return
-            
-        Returns:
-            DataFrame with airline delay statistics
-        """
-        query = f"""
+        """Query: Largest airlines with their delay and cancellation rates"""
+        return self._run(f"""
         SELECT
             Reporting_Airline,
-            COUNT(*) as total_flights,
-            AVG(DepDelay) as avg_departure_delay,
-            AVG(ArrDelay) as avg_arrival_delay,
-            SUM(CASE WHEN Cancelled = 1 THEN 1 ELSE 0 END) as cancelled_flights,
-            ROUND(SUM(CASE WHEN Cancelled = 1 THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 2) as cancellation_rate,
-            ROUND(SUM(CASE WHEN DepDel15 = 1 THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 2) as delay_rate_15min
+            MIN(Year) as first_year,
+            MAX(Year) as last_year,
+            {self.METRICS}
         FROM `{self.table_ref}`
         WHERE Reporting_Airline IS NOT NULL
         GROUP BY Reporting_Airline
-        HAVING total_flights > 1000
         ORDER BY total_flights DESC
         LIMIT {limit}
-        """
-        
-        try:
-            df = self.bq_client.query(query).to_dataframe()
-            logger.info(f"Retrieved top {len(df)} airlines")
-            return df
-        except Exception as e:
-            logger.error(f"Error querying top airlines: {e}")
-            return pd.DataFrame()
-    
+        """, "top airlines")
+
     def query_top_routes(self, limit: int = 30) -> pd.DataFrame:
-        """
-        Query: Top routes by flight volume and delays
-        
-        Args:
-            limit: Number of routes to return
-            
-        Returns:
-            DataFrame with route statistics
-        """
-        query = f"""
+        """Query: Busiest routes with their delay and cancellation rates"""
+        return self._run(f"""
         SELECT
             CONCAT(Origin, ' → ', Dest) as route,
             Origin,
             Dest,
-            COUNT(*) as total_flights,
-            AVG(DepDelay) as avg_departure_delay,
-            AVG(ArrDelay) as avg_arrival_delay,
             AVG(Distance) as avg_distance,
-            SUM(CASE WHEN Cancelled = 1 THEN 1 ELSE 0 END) as cancelled_flights
+            {self.METRICS}
         FROM `{self.table_ref}`
         WHERE Origin IS NOT NULL AND Dest IS NOT NULL
         GROUP BY Origin, Dest
-        HAVING total_flights > 100
         ORDER BY total_flights DESC
         LIMIT {limit}
-        """
-        
-        try:
-            df = self.bq_client.query(query).to_dataframe()
-            logger.info(f"Retrieved top {len(df)} routes")
-            return df
-        except Exception as e:
-            logger.error(f"Error querying top routes: {e}")
-            return pd.DataFrame()
-    
+        """, "top routes")
+
     def query_monthly_trends(self) -> pd.DataFrame:
-        """
-        Query: Flight trends by month across all years
-        
-        Returns:
-            DataFrame with monthly statistics
-        """
-        query = f"""
+        """Query: Seasonality, by calendar month across all years"""
+        return self._run(f"""
         SELECT
             Month,
-            COUNT(*) as total_flights,
-            AVG(DepDelay) as avg_departure_delay,
-            AVG(ArrDelay) as avg_arrival_delay,
-            SUM(CASE WHEN Cancelled = 1 THEN 1 ELSE 0 END) as cancelled_flights,
-            AVG(Distance) as avg_distance
+            {self.METRICS}
         FROM `{self.table_ref}`
         WHERE Month IS NOT NULL
         GROUP BY Month
         ORDER BY Month
-        """
-        
-        try:
-            df = self.bq_client.query(query).to_dataframe()
-            logger.info(f"Retrieved monthly trends: {len(df)} months")
-            return df
-        except Exception as e:
-            logger.error(f"Error querying monthly trends: {e}")
-            return pd.DataFrame()
-    
+        """, "monthly trends")
+
     def query_day_of_week_analysis(self) -> pd.DataFrame:
-        """
-        Query: Analysis by day of week
-        
-        Returns:
-            DataFrame with day of week statistics
-        """
-        query = f"""
+        """Query: Analysis by day of week"""
+        return self._run(f"""
         SELECT
             DayOfWeek,
             CASE DayOfWeek
-                WHEN 1 THEN 'Monday'
-                WHEN 2 THEN 'Tuesday'
-                WHEN 3 THEN 'Wednesday'
-                WHEN 4 THEN 'Thursday'
-                WHEN 5 THEN 'Friday'
-                WHEN 6 THEN 'Saturday'
-                WHEN 7 THEN 'Sunday'
+                WHEN 1 THEN 'Mon' WHEN 2 THEN 'Tue' WHEN 3 THEN 'Wed' WHEN 4 THEN 'Thu'
+                WHEN 5 THEN 'Fri' WHEN 6 THEN 'Sat' WHEN 7 THEN 'Sun'
             END as day_name,
-            COUNT(*) as total_flights,
-            AVG(DepDelay) as avg_departure_delay,
-            AVG(ArrDelay) as avg_arrival_delay,
-            SUM(CASE WHEN Cancelled = 1 THEN 1 ELSE 0 END) as cancelled_flights
+            {self.METRICS}
         FROM `{self.table_ref}`
         WHERE DayOfWeek IS NOT NULL
         GROUP BY DayOfWeek
         ORDER BY DayOfWeek
-        """
-        
-        try:
-            df = self.bq_client.query(query).to_dataframe()
-            logger.info(f"Retrieved day of week analysis: {len(df)} days")
-            return df
-        except Exception as e:
-            logger.error(f"Error querying day of week analysis: {e}")
-            return pd.DataFrame()
-    
+        """, "day of week analysis")
+
+    def query_departure_hour(self) -> pd.DataFrame:
+        """Query: How delays build up over the day (scheduled departure hour)"""
+        return self._run(f"""
+        SELECT
+            CAST(FLOOR(CRSDepTime / 100) AS INTEGER) as departure_hour,
+            {self.METRICS}
+        FROM `{self.table_ref}`
+        WHERE CRSDepTime >= 0 AND CRSDepTime < 2400
+        GROUP BY 1
+        ORDER BY 1
+        """, "departure hours")
+
     def query_cancellation_analysis(self) -> pd.DataFrame:
         """
-        Query: Cancellation analysis by reason
-        
-        Returns:
-            DataFrame with cancellation statistics
+        Query: Cancellations by reason, per year
+
+        Only cancellations that carry a reason code. BTS started recording the
+        code in June 2003, so earlier cancellations cannot be attributed.
         """
-        query = f"""
+        return self._run(f"""
         SELECT
+            Year,
             CancellationCode,
             CASE CancellationCode
                 WHEN 'A' THEN 'Carrier'
                 WHEN 'B' THEN 'Weather'
                 WHEN 'C' THEN 'National Air System'
                 WHEN 'D' THEN 'Security'
-                ELSE 'Unknown'
             END as cancellation_reason,
-            COUNT(*) as cancellation_count,
-            ROUND(COUNT(*) * 100.0 / SUM(COUNT(*)) OVER (), 2) as percentage
+            COUNT(*) as cancellation_count
         FROM `{self.table_ref}`
-        WHERE Cancelled = 1 AND CancellationCode IS NOT NULL
-        GROUP BY CancellationCode
-        ORDER BY cancellation_count DESC
-        """
-        
-        try:
-            df = self.bq_client.query(query).to_dataframe()
-            logger.info(f"Retrieved cancellation analysis: {len(df)} reasons")
-            return df
-        except Exception as e:
-            logger.error(f"Error querying cancellation analysis: {e}")
-            return pd.DataFrame()
-    
+        WHERE Cancelled = 1 AND CancellationCode IN ('A', 'B', 'C', 'D')
+        GROUP BY Year, CancellationCode
+        ORDER BY Year, CancellationCode
+        """, "cancellation analysis")
+
+    @staticmethod
+    def _bars(ax, labels, values, title, ylabel="", horizontal=False):
+        if horizontal:
+            ax.barh([str(x) for x in labels], values, color=SERIES[0], height=0.65)
+            ax.invert_yaxis()
+            ax.set_xlabel(ylabel)
+            ax.grid(True, axis="x")
+            ax.grid(False, axis="y")
+        else:
+            ax.bar(labels, values, color=SERIES[0], width=0.65)
+            ax.set_ylabel(ylabel)
+            ax.grid(True, axis="y")
+            ax.grid(False, axis="x")
+        ax.set_title(title, loc="left", fontweight="bold")
+
+    @staticmethod
+    def _line(ax, x, y, title, ylabel):
+        ax.plot(x, y, color=SERIES[0], linewidth=2, marker="o", markersize=4)
+        ax.set_title(title, loc="left", fontweight="bold")
+        ax.set_ylabel(ylabel)
+        ax.set_ylim(bottom=0)
+
+    @staticmethod
+    def _stacked_share(ax, frame, title):
+        """frame: one column per category, one row per year, any unit"""
+        share = frame.div(frame.sum(axis=1), axis=0) * 100
+        bottom = pd.Series(0.0, index=share.index)
+        for color, column in zip(SERIES, share.columns):
+            ax.bar(share.index, share[column], bottom=bottom, color=color, width=0.75,
+                   edgecolor="white", linewidth=0.8, label=column)
+            bottom += share[column]
+        ax.set_title(title, loc="left", fontweight="bold")
+        ax.set_ylabel("Share (%)")
+        ax.set_ylim(0, 100)
+        ax.grid(False, axis="x")
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.1), ncol=len(share.columns), frameon=False)
+
+    @staticmethod
+    def _save(fig, output_path):
+        fig.tight_layout()
+        fig.savefig(output_path, dpi=160, bbox_inches="tight")
+        plt.close(fig)
+        logger.info(f"Plot saved to {output_path}")
+
     def plot_delays_by_year(self, df: pd.DataFrame, output_path: str = "delays_by_year.png"):
         """Plot delay trends by year"""
         if df.empty:
             logger.warning("No data to plot for delays by year")
             return
-        
-        fig, axes = plt.subplots(2, 2, figsize=(16, 12))
-        
-        # Average delays over time
-        ax1 = axes[0, 0]
-        ax1.plot(df['Year'], df['avg_departure_delay'], marker='o', label='Departure Delay', linewidth=2)
-        ax1.plot(df['Year'], df['avg_arrival_delay'], marker='s', label='Arrival Delay', linewidth=2)
-        ax1.set_title('Average Flight Delays by Year', fontsize=14, fontweight='bold')
-        ax1.set_xlabel('Year', fontsize=12)
-        ax1.set_ylabel('Average Delay (minutes)', fontsize=12)
-        ax1.legend()
-        ax1.grid(True, alpha=0.3)
-        
-        # Delay causes over time
-        ax2 = axes[0, 1]
-        ax2.plot(df['Year'], df['avg_carrier_delay'], label='Carrier', marker='o')
-        ax2.plot(df['Year'], df['avg_weather_delay'], label='Weather', marker='s')
-        ax2.plot(df['Year'], df['avg_nas_delay'], label='NAS', marker='^')
-        ax2.plot(df['Year'], df['avg_late_aircraft_delay'], label='Late Aircraft', marker='d')
-        ax2.set_title('Delay Causes by Year', fontsize=14, fontweight='bold')
-        ax2.set_xlabel('Year', fontsize=12)
-        ax2.set_ylabel('Average Delay (minutes)', fontsize=12)
-        ax2.legend()
-        ax2.grid(True, alpha=0.3)
-        
-        # Total flights over time
-        ax3 = axes[1, 0]
-        ax3.bar(df['Year'], df['total_flights'], color='steelblue', alpha=0.7)
-        ax3.set_title('Total Flights by Year', fontsize=14, fontweight='bold')
-        ax3.set_xlabel('Year', fontsize=12)
-        ax3.set_ylabel('Total Flights', fontsize=12)
-        ax3.grid(True, alpha=0.3, axis='y')
-        
-        # Cancellation rate over time
-        ax4 = axes[1, 1]
-        cancellation_rate = (df['cancelled_flights'] / df['total_flights'] * 100)
-        ax4.plot(df['Year'], cancellation_rate, marker='o', color='red', linewidth=2)
-        ax4.set_title('Cancellation Rate by Year', fontsize=14, fontweight='bold')
-        ax4.set_xlabel('Year', fontsize=12)
-        ax4.set_ylabel('Cancellation Rate (%)', fontsize=12)
-        ax4.grid(True, alpha=0.3)
-        
-        plt.tight_layout()
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        logger.info(f"Delays by year plot saved to {output_path}")
-    
+
+        fig = plt.figure(figsize=(14, 13))
+        grid = fig.add_gridspec(3, 2)
+
+        ax = fig.add_subplot(grid[0, 0])
+        for color, column, label in ((SERIES[0], "avg_departure_delay", "Departure"),
+                                     (SERIES[1], "avg_arrival_delay", "Arrival")):
+            ax.plot(df["Year"], df[column], color=color, linewidth=2, marker="o", markersize=4, label=label)
+        ax.set_title("Average delay per flight", loc="left", fontweight="bold")
+        ax.set_ylabel("Minutes")
+        ax.legend(frameon=False)
+
+        self._line(fig.add_subplot(grid[0, 1]), df["Year"], df["delay_rate_15min"],
+                   "Departures delayed 15 minutes or more", "% of departures")
+        first = df["Year"].min()
+        self._bars(fig.add_subplot(grid[1, 0]), df["Year"], df["total_flights"] / 1e6,
+                   f"Scheduled flights per year ({first} starts in October)" if first == 1987
+                   else "Scheduled flights per year", "Million")
+        self._line(fig.add_subplot(grid[1, 1]), df["Year"], df["cancellation_rate"],
+                   "Cancellation rate", "% of scheduled flights")
+
+        causes = df[df["Year"] >= 2004].set_index("Year")[
+            ["carrier_delay_minutes", "weather_delay_minutes", "nas_delay_minutes",
+             "security_delay_minutes", "late_aircraft_delay_minutes"]]
+        causes.columns = ["Carrier", "Weather", "National Air System", "Security", "Late aircraft"]
+        if not causes.empty:
+            self._stacked_share(fig.add_subplot(grid[2, :]), causes,
+                                "Delay minutes by cause (flights arriving 15+ minutes late)")
+        self._save(fig, output_path)
+
+    def _plot_ranking(self, df, label_column, title, output_path):
+        """Four metrics for the same ordered list of airlines or routes"""
+        if df.empty:
+            logger.warning(f"No data to plot for {title}")
+            return
+        top = df.head(15)
+        fig, axes = plt.subplots(2, 2, figsize=(14, 11))
+        for ax, (column, name, unit, scale) in zip(axes.flat, (
+            ("total_flights", "Flights", "Million", 1e-6),
+            ("delay_rate_15min", "Departures delayed 15+ minutes", "%", 1),
+            ("cancellation_rate", "Cancellation rate", "%", 1),
+            ("avg_departure_delay", "Average departure delay", "Minutes", 1),
+        )):
+            self._bars(ax, top[label_column], top[column] * scale, name, unit, horizontal=True)
+        fig.suptitle(title, x=0.01, ha="left", fontsize=15, fontweight="bold")
+        self._save(fig, output_path)
+
     def plot_top_airlines(self, df: pd.DataFrame, output_path: str = "top_airlines.png"):
         """Plot top airlines analysis"""
-        if df.empty:
-            logger.warning("No data to plot for top airlines")
-            return
-        
-        fig, axes = plt.subplots(2, 2, figsize=(16, 12))
-        
-        # Top airlines by flight volume
-        ax1 = axes[0, 0]
-        top_10 = df.head(10)
-        ax1.barh(top_10['Reporting_Airline'], top_10['total_flights'], color='steelblue')
-        ax1.set_title('Top 10 Airlines by Flight Volume', fontsize=14, fontweight='bold')
-        ax1.set_xlabel('Total Flights', fontsize=12)
-        ax1.invert_yaxis()
-        ax1.grid(True, alpha=0.3, axis='x')
-        
-        # Average delays by airline
-        ax2 = axes[0, 1]
-        ax2.barh(top_10['Reporting_Airline'], top_10['avg_departure_delay'], color='coral')
-        ax2.set_title('Average Departure Delay by Airline (Top 10)', fontsize=14, fontweight='bold')
-        ax2.set_xlabel('Average Delay (minutes)', fontsize=12)
-        ax2.invert_yaxis()
-        ax2.grid(True, alpha=0.3, axis='x')
-        
-        # Cancellation rate
-        ax3 = axes[1, 0]
-        ax3.barh(top_10['Reporting_Airline'], top_10['cancellation_rate'], color='lightcoral')
-        ax3.set_title('Cancellation Rate by Airline (Top 10)', fontsize=14, fontweight='bold')
-        ax3.set_xlabel('Cancellation Rate (%)', fontsize=12)
-        ax3.invert_yaxis()
-        ax3.grid(True, alpha=0.3, axis='x')
-        
-        # Delay rate (15+ min)
-        ax4 = axes[1, 1]
-        ax4.barh(top_10['Reporting_Airline'], top_10['delay_rate_15min'], color='orange')
-        ax4.set_title('Delay Rate (15+ min) by Airline (Top 10)', fontsize=14, fontweight='bold')
-        ax4.set_xlabel('Delay Rate (%)', fontsize=12)
-        ax4.invert_yaxis()
-        ax4.grid(True, alpha=0.3, axis='x')
-        
-        plt.tight_layout()
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        logger.info(f"Top airlines plot saved to {output_path}")
-    
+        self._plot_ranking(df, "Reporting_Airline", "15 largest airlines, ordered by number of flights", output_path)
+
     def plot_top_routes(self, df: pd.DataFrame, output_path: str = "top_routes.png"):
         """Plot top routes analysis"""
+        self._plot_ranking(df, "route", "15 busiest routes, ordered by number of flights", output_path)
+
+    def _plot_cycle(self, df, labels, title, output_path):
+        """Volume and reliability over a repeating cycle (months, weekdays, hours)"""
         if df.empty:
-            logger.warning("No data to plot for top routes")
+            logger.warning(f"No data to plot for {title}")
             return
-        
-        fig, axes = plt.subplots(2, 1, figsize=(16, 12))
-        
-        # Top routes by volume
-        ax1 = axes[0]
-        top_15 = df.head(15)
-        ax1.barh(top_15['route'], top_15['total_flights'], color='teal', alpha=0.8)
-        ax1.set_title('Top 15 Routes by Flight Volume', fontsize=14, fontweight='bold')
-        ax1.set_xlabel('Total Flights', fontsize=12)
-        ax1.invert_yaxis()
-        ax1.grid(True, alpha=0.3, axis='x')
-        
-        # Average delays by route
-        ax2 = axes[1]
-        ax2.barh(top_15['route'], top_15['avg_departure_delay'], color='salmon', alpha=0.8)
-        ax2.set_title('Average Departure Delay by Route (Top 15)', fontsize=14, fontweight='bold')
-        ax2.set_xlabel('Average Delay (minutes)', fontsize=12)
-        ax2.invert_yaxis()
-        ax2.grid(True, alpha=0.3, axis='x')
-        
-        plt.tight_layout()
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        logger.info(f"Top routes plot saved to {output_path}")
-    
+        fig, axes = plt.subplots(2, 2, figsize=(14, 9))
+        for ax, (column, name, unit) in zip(axes.flat, (
+            ("flights_per_day", "Flights per day", "Flights"),
+            ("delay_rate_15min", "Departures delayed 15+ minutes", "%"),
+            ("cancellation_rate", "Cancellation rate", "%"),
+            ("avg_departure_delay", "Average departure delay", "Minutes"),
+        )):
+            self._bars(ax, labels, df[column], name, unit)
+        fig.suptitle(title, x=0.01, ha="left", fontsize=15, fontweight="bold")
+        self._save(fig, output_path)
+
     def plot_monthly_trends(self, df: pd.DataFrame, output_path: str = "monthly_trends.png"):
         """Plot monthly trends"""
         if df.empty:
-            logger.warning("No data to plot for monthly trends")
             return
-        
-        month_names = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 
-                      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-        
-        fig, axes = plt.subplots(2, 2, figsize=(16, 12))
-        
-        # Flight volume by month
-        ax1 = axes[0, 0]
-        ax1.bar(df['Month'], df['total_flights'], color='skyblue', alpha=0.8)
-        ax1.set_xticks(range(1, 13))
-        ax1.set_xticklabels(month_names, rotation=45)
-        ax1.set_title('Total Flights by Month', fontsize=14, fontweight='bold')
-        ax1.set_ylabel('Total Flights', fontsize=12)
-        ax1.grid(True, alpha=0.3, axis='y')
-        
-        # Average delays by month
-        ax2 = axes[0, 1]
-        ax2.plot(df['Month'], df['avg_departure_delay'], marker='o', label='Departure', linewidth=2)
-        ax2.plot(df['Month'], df['avg_arrival_delay'], marker='s', label='Arrival', linewidth=2)
-        ax2.set_xticks(range(1, 13))
-        ax2.set_xticklabels(month_names, rotation=45)
-        ax2.set_title('Average Delays by Month', fontsize=14, fontweight='bold')
-        ax2.set_ylabel('Average Delay (minutes)', fontsize=12)
-        ax2.legend()
-        ax2.grid(True, alpha=0.3)
-        
-        # Cancellations by month
-        ax3 = axes[1, 0]
-        cancellation_rate = (df['cancelled_flights'] / df['total_flights'] * 100)
-        ax3.bar(df['Month'], cancellation_rate, color='lightcoral', alpha=0.8)
-        ax3.set_xticks(range(1, 13))
-        ax3.set_xticklabels(month_names, rotation=45)
-        ax3.set_title('Cancellation Rate by Month', fontsize=14, fontweight='bold')
-        ax3.set_ylabel('Cancellation Rate (%)', fontsize=12)
-        ax3.grid(True, alpha=0.3, axis='y')
-        
-        # Average distance by month
-        ax4 = axes[1, 1]
-        ax4.bar(df['Month'], df['avg_distance'], color='lightgreen', alpha=0.8)
-        ax4.set_xticks(range(1, 13))
-        ax4.set_xticklabels(month_names, rotation=45)
-        ax4.set_title('Average Flight Distance by Month', fontsize=14, fontweight='bold')
-        ax4.set_ylabel('Average Distance (miles)', fontsize=12)
-        ax4.grid(True, alpha=0.3, axis='y')
-        
-        plt.tight_layout()
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        logger.info(f"Monthly trends plot saved to {output_path}")
-    
+        names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        self._plot_cycle(df, [names[int(m) - 1] for m in df["Month"]], "By month", output_path)
+
     def plot_day_of_week_analysis(self, df: pd.DataFrame, output_path: str = "day_of_week.png"):
         """Plot day of week analysis"""
         if df.empty:
-            logger.warning("No data to plot for day of week")
             return
-        
-        fig, axes = plt.subplots(2, 2, figsize=(16, 12))
-        
-        # Flight volume by day
-        ax1 = axes[0, 0]
-        ax1.bar(df['day_name'], df['total_flights'], color='steelblue', alpha=0.8)
-        ax1.set_title('Total Flights by Day of Week', fontsize=14, fontweight='bold')
-        ax1.set_ylabel('Total Flights', fontsize=12)
-        ax1.tick_params(axis='x', rotation=45)
-        ax1.grid(True, alpha=0.3, axis='y')
-        
-        # Average delays by day
-        ax2 = axes[0, 1]
-        ax2.plot(df['day_name'], df['avg_departure_delay'], marker='o', label='Departure', linewidth=2)
-        ax2.plot(df['day_name'], df['avg_arrival_delay'], marker='s', label='Arrival', linewidth=2)
-        ax2.set_title('Average Delays by Day of Week', fontsize=14, fontweight='bold')
-        ax2.set_ylabel('Average Delay (minutes)', fontsize=12)
-        ax2.tick_params(axis='x', rotation=45)
-        ax2.legend()
-        ax2.grid(True, alpha=0.3)
-        
-        # Cancellations by day
-        ax3 = axes[1, 0]
-        cancellation_rate = (df['cancelled_flights'] / df['total_flights'] * 100)
-        ax3.bar(df['day_name'], cancellation_rate, color='lightcoral', alpha=0.8)
-        ax3.set_title('Cancellation Rate by Day of Week', fontsize=14, fontweight='bold')
-        ax3.set_ylabel('Cancellation Rate (%)', fontsize=12)
-        ax3.tick_params(axis='x', rotation=45)
-        ax3.grid(True, alpha=0.3, axis='y')
-        
-        # Flight volume comparison (bar chart with trend)
-        ax4 = axes[1, 1]
-        colors = ['lightblue' if x < df['total_flights'].mean() else 'darkblue' for x in df['total_flights']]
-        ax4.bar(df['day_name'], df['total_flights'], color=colors, alpha=0.8)
-        ax4.axhline(y=df['total_flights'].mean(), color='red', linestyle='--', label='Average')
-        ax4.set_title('Flight Volume by Day (vs Average)', fontsize=14, fontweight='bold')
-        ax4.set_ylabel('Total Flights', fontsize=12)
-        ax4.tick_params(axis='x', rotation=45)
-        ax4.legend()
-        ax4.grid(True, alpha=0.3, axis='y')
-        
-        plt.tight_layout()
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        logger.info(f"Day of week plot saved to {output_path}")
-    
+        self._plot_cycle(df, df["day_name"], "By day of week", output_path)
+
+    def plot_departure_hour(self, df: pd.DataFrame, output_path: str = "departure_hour.png"):
+        """Plot how delays build up over the day"""
+        if df.empty:
+            return
+        self._plot_cycle(df, df["departure_hour"].astype(int), "By scheduled departure hour", output_path)
+
     def plot_cancellation_analysis(self, df: pd.DataFrame, output_path: str = "cancellation_analysis.png"):
         """Plot cancellation analysis"""
         if df.empty:
             logger.warning("No data to plot for cancellation analysis")
             return
-        
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
-        
-        # Pie chart of cancellation reasons
-        ax1.pie(df['cancellation_count'], labels=df['cancellation_reason'], autopct='%1.1f%%',
-               startangle=90, colors=sns.color_palette("Set3"))
-        ax1.set_title('Cancellation Reasons Distribution', fontsize=14, fontweight='bold')
-        
-        # Bar chart of cancellation counts
-        ax2.bar(df['cancellation_reason'], df['cancellation_count'], color='coral', alpha=0.8)
-        ax2.set_title('Cancellation Counts by Reason', fontsize=14, fontweight='bold')
-        ax2.set_ylabel('Cancellation Count', fontsize=12)
-        ax2.tick_params(axis='x', rotation=45)
-        ax2.grid(True, alpha=0.3, axis='y')
-        
-        # Add percentage labels on bars
-        for i, (reason, count, pct) in enumerate(zip(df['cancellation_reason'], 
-                                                      df['cancellation_count'], 
-                                                      df['percentage'])):
-            ax2.text(i, count, f'{pct}%', ha='center', va='bottom', fontweight='bold')
-        
-        plt.tight_layout()
-        plt.savefig(output_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        logger.info(f"Cancellation analysis plot saved to {output_path}")
-    
+
+        order = ["Carrier", "Weather", "National Air System", "Security"]
+        total = df.groupby("cancellation_reason")["cancellation_count"].sum().reindex(order).fillna(0)
+        by_year = df.pivot_table(index="Year", columns="cancellation_reason", values="cancellation_count",
+                                 aggfunc="sum").reindex(columns=order).fillna(0)
+        by_year = by_year[by_year.index >= 2004]
+
+        fig = plt.figure(figsize=(14, 9))
+        grid = fig.add_gridspec(2, 1, height_ratios=[1, 1.6])
+        ax = fig.add_subplot(grid[0])
+        self._bars(ax, total.index, total / 1e6, f"Coded cancellations by reason, since June 2003",
+                   "Million", horizontal=True)
+        for i, value in enumerate(total):
+            ax.annotate(f"{100 * value / total.sum():.1f}%", (value / 1e6, i), xytext=(4, 0),
+                        textcoords="offset points", va="center")
+        ax.margins(x=0.1)
+        if not by_year.empty:
+            self._stacked_share(fig.add_subplot(grid[1]), by_year, "Reason mix per year")
+        self._save(fig, output_path)
+
     def generate_all_visualizations(self, output_dir: str = "analytics/output") -> Dict[str, Any]:
         """
         Generate all analytics queries and visualizations
@@ -588,6 +437,7 @@ class FlightAnalytics:
         
         logger.info("5. Querying day of week analysis...")
         day_of_week = self.query_day_of_week_analysis()
+        departure_hour = self.query_departure_hour()
         
         logger.info("6. Querying cancellation analysis...")
         cancellation_analysis = self.query_cancellation_analysis()
@@ -600,6 +450,7 @@ class FlightAnalytics:
         self.plot_monthly_trends(monthly_trends, f"{output_dir}/monthly_trends.png")
         self.plot_day_of_week_analysis(day_of_week, f"{output_dir}/day_of_week.png")
         self.plot_cancellation_analysis(cancellation_analysis, f"{output_dir}/cancellation_analysis.png")
+        self.plot_departure_hour(departure_hour, f"{output_dir}/departure_hour.png")
         
         # Save data to CSV for further analysis
         logger.info("\nSaving query results to CSV...")
@@ -609,11 +460,13 @@ class FlightAnalytics:
         monthly_trends.to_csv(f"{output_dir}/monthly_trends.csv", index=False)
         day_of_week.to_csv(f"{output_dir}/day_of_week.csv", index=False)
         cancellation_analysis.to_csv(f"{output_dir}/cancellation_analysis.csv", index=False)
+        departure_hour.to_csv(f"{output_dir}/departure_hour.csv", index=False)
+        pd.DataFrame([table_info]).to_csv(f"{output_dir}/table_info.csv", index=False)
         
         # Create summary
         summary = {
             "table_info": table_info,
-            "total_visualizations": 6,
+            "total_visualizations": 7,
             "output_directory": output_dir,
             "generation_time": datetime.now().isoformat()
         }
@@ -622,7 +475,7 @@ class FlightAnalytics:
         logger.info("Analytics and Visualization Complete!")
         logger.info("="*60)
         logger.info(f"Output directory: {output_dir}")
-        logger.info(f"Total visualizations: 6")
+        logger.info(f"Total visualizations: 7")
         logger.info(f"Table rows analyzed: {table_info.get('total_rows', 'N/A'):,}")
         logger.info("="*60)
         
@@ -632,8 +485,8 @@ class FlightAnalytics:
 def main():
     """Main execution function"""
     parser = argparse.ArgumentParser(description='Flight Analytics and Visualization')
-    parser.add_argument('--project-id', default=os.environ.get("GCP_PROJECT_ID", "double-arbor-475907-s5"),
-                        help='GCP project ID')
+    parser.add_argument('--project-id', default=os.environ.get("GCP_PROJECT_ID"),
+                        required=not os.environ.get("GCP_PROJECT_ID"), help='GCP project ID')
     parser.add_argument('--dataset-id', default='aero_dataset',
                         help='BigQuery dataset ID')
     parser.add_argument('--table-id', default='flights_raw',

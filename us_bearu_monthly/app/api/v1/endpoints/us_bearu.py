@@ -4,19 +4,19 @@ import zipfile
 
 import requests
 from bs4 import BeautifulSoup
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from google.cloud import storage
 
 import logging
 import time
-from typing import List
+from typing import List, Optional
 from google.cloud import bigquery
 
 from google.api_core import exceptions
 
-router = APIRouter()
+from app import config, serving_layer
 
-storage_client = storage.Client(project="double-arbor-475907-s5")
+router = APIRouter()
 
 #!/usr/bin/env python3
 """
@@ -234,8 +234,8 @@ class DataLoader:
             logger.info(f"Range: {os.path.basename(batch[0])} to {os.path.basename(batch[-1])}")
 
             try:
-                # For first batch, optionally truncate table
-                disposition = write_disposition if i > 0 else write_disposition
+                # Only the first batch may truncate; later batches must append
+                disposition = write_disposition if i == 0 else "WRITE_APPEND"
 
                 # Load the batch
                 job = self.load_batch(batch, write_disposition=disposition)
@@ -250,6 +250,10 @@ class DataLoader:
             except Exception as e:
                 logger.error(f"❌ Failed to load batch {batch_num}: {e}")
                 total_stats["failed_batches"] += 1
+                if i == 0 and write_disposition == "WRITE_TRUNCATE":
+                    # Appending now would mix new rows into the old, untruncated table
+                    logger.error("Truncating batch failed, stopping. The table was not changed.")
+                    break
                 continue
 
             # Brief pause between batches
@@ -396,8 +400,8 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description='Load historical flight data from GCS to BigQuery')
-    parser.add_argument('--project-id', default=os.environ.get("GCP_PROJECT_ID", "double-arbor-475907-s5"),
-                        help='GCP project ID')
+    parser.add_argument('--project-id', default=os.environ.get("GCP_PROJECT_ID"),
+                        required=not os.environ.get("GCP_PROJECT_ID"), help='GCP project ID')
     parser.add_argument('--dataset-id', default='aero_dataset',
                         help='BigQuery dataset ID')
     parser.add_argument('--table-id', default='flights_raw',
@@ -473,7 +477,7 @@ if __name__ == "__main__":
 
 
 
-def collect_data_to_gcs(year, month, bucket_name: str = "aero_data"):
+def collect_data_to_gcs(year, month, bucket_name: str):
     url = "https://www.transtats.bts.gov/DL_SelectFields.aspx?gnoyr_VQ=FGJ&QO_fu146_anzr=b0-gvzr"
 
     fields_to_select = [
@@ -587,6 +591,7 @@ def collect_data_to_gcs(year, month, bucket_name: str = "aero_data"):
             print(f"✅ Renamed {csv_files[0]} → {year}_{month:02d}.csv")
 
             # Handle bucket creation/retrieval
+            storage_client = storage.Client(project=config.project_id())
             bucket = storage_client.lookup_bucket(bucket_name)
             if bucket is None:
                 print(f"⚠️ Bucket {bucket_name} does not exist. Creating...")
@@ -618,20 +623,58 @@ def collect_data_to_gcs(year, month, bucket_name: str = "aero_data"):
         raise
 
 
-@router.get("/collect-data/{year}/{month}")
-def to_big_query(year, month, bucket_name: str = "aero_data"):
-    gcs_path = collect_data_to_gcs(year, month, bucket_name)
+BTS_PREZIP_URL = (
+    "https://transtats.bts.gov/PREZIP/"
+    "On_Time_Reporting_Carrier_On_Time_Performance_1987_present_{year}_{month}.zip"
+)
+# One call catches up a few months at most, to stay within the request timeout
+MAX_MONTHS_PER_RUN = 3
 
-    project_id = os.environ.get("GCP_PROJECT_ID", "teencare-2026")
-    dataset_id = "aero_dataset"
-    table_id = "flights_raw"
 
-    loader = DataLoader(
-        project_id=project_id,
-        dataset_id=dataset_id,
-        table_id=table_id,
-        bucket_name=bucket_name
+def is_published(year: int, month: int) -> bool:
+    response = requests.head(BTS_PREZIP_URL.format(year=year, month=month), timeout=60)
+    if response.status_code == 404:
+        return False
+    response.raise_for_status()
+    return True
+
+
+def make_loader(bucket_name: Optional[str] = None) -> DataLoader:
+    return DataLoader(
+        project_id=config.project_id(),
+        dataset_id="aero_dataset",
+        table_id="flights_raw",
+        bucket_name=bucket_name or config.bucket_name(),
     )
+
+
+def count_month_rows(loader: DataLoader, year: int, month: int) -> int:
+    query = (
+        f"SELECT COUNT(*) AS n FROM `{loader.table_ref}` "
+        f"WHERE Year = {int(year)} AND Month = {int(month)}"
+    )
+    return list(loader.bq_client.query(query).result())[0]["n"]
+
+
+def latest_loaded_month(loader: DataLoader):
+    query = f"SELECT MAX(FlightDate) AS latest FROM `{loader.table_ref}`"
+    latest = list(loader.bq_client.query(query).result())[0]["latest"]
+    return (latest.year, latest.month) if latest else None
+
+
+def load_month(loader: DataLoader, year: int, month: int) -> dict:
+    """Load one month into flights_raw. A month that is already there is left alone."""
+    rows = count_month_rows(loader, year, month)
+    if rows:
+        logger.info(f"{year}-{month:02d} already has {rows:,} rows, not loading it again")
+        return {"month": f"{year}-{month:02d}", "status": "already_loaded", "rows": rows}
+
+    gcs_path = collect_data_to_gcs(year, month, loader.bucket_name)
+    if not gcs_path:
+        raise HTTPException(
+            status_code=502,
+            detail=f"No CSV found in the BTS download for {year}-{month:02d}",
+        )
 
     stats = loader.load_year_range(
         start_year=year,
@@ -643,15 +686,55 @@ def to_big_query(year, month, bucket_name: str = "aero_data"):
 
     loader.print_summary(stats)
 
-    if stats.get("failed_batches", 0) == 0:
-        print("✅ All batches loaded successfully!")
-    else:
-        print(f"⚠️  {stats.get('failed_batches', 0)} batches failed")
+    failed_batches = stats.get("failed_batches", 0)
+    if failed_batches or not stats.get("successful_batches"):
+        print(f"⚠️  Load failed: {failed_batches} batches failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"BigQuery load failed for {year}-{month:02d}. The CSV is at {gcs_path}",
+        )
+    print("✅ All batches loaded successfully!")
+    return {"month": f"{year}-{month:02d}", "status": "loaded", "gcs_path": gcs_path}
 
-    logger.info("\nNext steps:")
-    logger.info("1. Query the data:")
-    logger.info(f"   bq query 'SELECT COUNT(*) FROM `{project_id}.{dataset_id}.{table_id}`'")
-    logger.info("2. Run analytics queries")
-    logger.info("3. Create visualizations with the data")
 
-    return {"gcs_path": gcs_path}
+def refresh_serving(loader: DataLoader) -> dict:
+    """Recompute the batch views, so the serving layer reflects the master dataset."""
+    try:
+        return serving_layer.refresh(loader.bq_client, loader.project_id, loader.dataset_id)
+    except Exception as e:
+        logger.exception("Serving layer refresh failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"The data is loaded but the serving layer refresh failed: {e}",
+        )
+
+
+@router.post("/collect-data/next")
+def collect_next_months(bucket_name: Optional[str] = None):
+    """Scheduled batch run: load every newly published month, then recompute the batch views."""
+    loader = make_loader(bucket_name)
+    latest = latest_loaded_month(loader)
+    if latest is None:
+        raise HTTPException(
+            status_code=409,
+            detail="flights_raw is empty. Run setup/load_historical_data.py first.",
+        )
+
+    year, month = latest
+    results = []
+    while len(results) < MAX_MONTHS_PER_RUN:
+        year, month = (year, month + 1) if month < 12 else (year + 1, 1)
+        if not is_published(year, month):
+            break
+        results.append(load_month(loader, year, month))
+
+    # Refresh even without new data, so a run that failed here last time heals itself
+    return {"months": results, "serving": refresh_serving(loader)}
+
+
+@router.post("/collect-data/{year}/{month}")
+def to_big_query(year: int, month: int, bucket_name: Optional[str] = None):
+    loader = make_loader(bucket_name)
+    result = load_month(loader, year, month)
+    result["serving"] = refresh_serving(loader)
+    return result

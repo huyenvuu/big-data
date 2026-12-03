@@ -12,6 +12,8 @@ __pycache__
 .venv/
 jar/
 Results
+# the results chapter and its data; without this "Results" also hides docs/results on Windows and macOS
+!docs/results/
 
 .env
 

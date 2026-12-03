@@ -62,7 +62,10 @@ jobs:
           service: ${{ env.SERVICE_NAME }}
           region: ${{ env.CLOUD_RUN_REGION }}
           image: ${{ steps.image_url.outputs.url }}
-          flags: '--allow-unauthenticated'
+          flags: '--no-allow-unauthenticated --timeout=900 --memory=2Gi'
+          env_vars: |
+            GCP_PROJECT_ID=${{ secrets.GCP_PROJECT_ID }}
+            GCS_BUCKET=${{ vars.GCS_BUCKET || format('{0}-aero-data', secrets.GCP_PROJECT_ID) }}
 
   vm-instance-deploy:
     runs-on: ubuntu-latest
@@ -86,6 +89,24 @@ jobs:
 
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Write the VM settings
+        env:
+          AVIATIONSTACK_API_KEY: ${{ secrets.AVIATIONSTACK_API_KEY }}
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          AVIATIONSTACK_POLL_SECONDS: ${{ vars.AVIATIONSTACK_POLL_SECONDS || '3600' }}
+        run: |
+          if [ -z "$AVIATIONSTACK_API_KEY" ]; then
+            echo "Add the AVIATIONSTACK_API_KEY repository secret" >&2
+            exit 1
+          fi
+          {
+            echo "AVIATIONSTACK_API_KEY=$AVIATIONSTACK_API_KEY"
+            echo "GCP_PROJECT_ID=$GCP_PROJECT_ID"
+            echo "AVIATIONSTACK_POLL_SECONDS=$AVIATIONSTACK_POLL_SECONDS"
+          } > aviation_stack/.env
 
       - name: Copy files to GCE
         run: |
@@ -102,5 +123,5 @@ jobs:
           gcloud compute ssh ${{ env.VM_NAME }} --zone ${{ env.VM_ZONE }} --command '
             cd ~/big_data/aviation_stack
 
-            bash docker-setup.sh
+            bash vm-start.sh
           '

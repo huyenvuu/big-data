@@ -221,8 +221,8 @@ class HistoricalDataLoader:
             logger.info(f"Range: {os.path.basename(batch[0])} to {os.path.basename(batch[-1])}")
 
             try:
-                # For first batch, optionally truncate table
-                disposition = write_disposition if i > 0 else write_disposition
+                # Only the first batch may truncate; later batches must append
+                disposition = write_disposition if i == 0 else "WRITE_APPEND"
 
                 # Load the batch
                 job = self.load_batch(batch, write_disposition=disposition)
@@ -237,6 +237,10 @@ class HistoricalDataLoader:
             except Exception as e:
                 logger.error(f"❌ Failed to load batch {batch_num}: {e}")
                 total_stats["failed_batches"] += 1
+                if i == 0 and write_disposition == "WRITE_TRUNCATE":
+                    # Appending now would mix new rows into the old, untruncated table
+                    logger.error("Truncating batch failed, stopping. The table was not changed.")
+                    break
                 continue
 
             # Brief pause between batches
@@ -380,14 +384,14 @@ def main():
     import argparse
 
     parser = argparse.ArgumentParser(description='Load historical flight data from GCS to BigQuery')
-    parser.add_argument('--project-id', default=os.environ.get("GCP_PROJECT_ID", "double-arbor-475907-s5"),
-                        help='GCP project ID')
+    parser.add_argument('--project-id', default=os.environ.get("GCP_PROJECT_ID"),
+                        required=not os.environ.get("GCP_PROJECT_ID"), help='GCP project ID')
     parser.add_argument('--dataset-id', default='aero_dataset',
                         help='BigQuery dataset ID')
     parser.add_argument('--table-id', default='flights_raw',
                         help='BigQuery table ID')
-    parser.add_argument('--bucket-name', default='aero_data',
-                        help='GCS bucket name')
+    parser.add_argument('--bucket-name', default=os.environ.get("GCS_BUCKET", "aero_data"),
+                        help='GCS bucket name (or set GCS_BUCKET)')
     parser.add_argument('--batch-size', type=int, default=50,
                         help='Number of files to load per batch')
     parser.add_argument('--start-year', type=int, default=None,

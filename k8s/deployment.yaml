@@ -16,11 +16,13 @@ spec:
       containers:
       - name: producer
         image: gcr.io/aero-project-2025/aero-app:latest
-        command: ["python", "kafka/producer.py"]
+        command: ["python", "aviation_stack/kafka_producer.py"]
         env:
         - name: KAFKA_BOOTSTRAP_SERVERS
           value: "my-cluster-kafka-bootstrap.kafka.svc:9092"
-        - name: AVIATION_STACK_API_KEY
+        - name: KAFKA_TOPIC
+          value: "aviation.flights"
+        - name: AVIATIONSTACK_API_KEY
           valueFrom:
             secretKeyRef:
               name: aero-secrets
@@ -48,6 +50,8 @@ spec:
         env:
         - name: KAFKA_BOOTSTRAP_SERVERS
           value: "my-cluster-kafka-bootstrap.kafka.svc:9092"
+        - name: KAFKA_TOPIC
+          value: "aviation.flights"
         - name: GOOGLE_APPLICATION_CREDENTIALS
           value: "/var/secrets/google/key.json"
         volumeMounts:

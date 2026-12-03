@@ -33,7 +33,21 @@ These are some of the fields in the dataset:
 - **Scripts**: Includes utility scripts for bootstrapping and loading data.
 
 ## 4. Results
+
+Batch, speed and serving layers, the anomaly detection, the delay model and the dashboard are
+described in [docs/lambda_pipeline.md](docs/lambda_pipeline.md). The results chapter, from a
+local run on 1987-2024, is in [docs/results/](docs/results/results_chapter_preview.pdf).
+
+The links below belong to the original cloud deployment and do not show the changes above.
+
 - [monthly api](https://us-bearu-830457022430.asia-east1.run.app/docs)
 - [realtime: kafka](http://34.92.90.200:9000/)
 - [realtime: spark](http://34.92.90.200:4040)
 - [looker studio](https://lookerstudio.google.com/reporting/081b7d2c-260e-4a14-b09e-cf9e0e2e1da8)
+
+The monthly API requires authentication. The caller needs the Cloud Run Invoker role:
+
+```bash
+curl -X POST -H "Authorization: Bearer $(gcloud auth print-identity-token)" \
+  https://us-bearu-830457022430.asia-east1.run.app/api/v1/us_bearu/collect-data/2024/1
+```

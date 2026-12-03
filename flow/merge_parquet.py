@@ -1,6 +1,31 @@
+import argparse
+
 from pyspark.sql import SparkSession
 
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Merge many Parquet files into one")
+    parser.add_argument("--input", default="gs://aero_data/full_data_new.parquet/",
+                        help="Folder containing multiple parquet files")
+    parser.add_argument("--output", default="gs://aero_data/full_data_new_merged.parquet",
+                        help="Destination for the merged parquet, must differ from --input")
+    return parser.parse_args()
+
+
+def check_paths(spark, input_path, output_path):
+    """Refuse overlapping paths: overwriting the output would delete the input."""
+    def qualify(path):
+        hadoop_path = spark._jvm.org.apache.hadoop.fs.Path(path)
+        fs = hadoop_path.getFileSystem(spark._jsc.hadoopConfiguration())
+        return fs.makeQualified(hadoop_path).toString().rstrip("/") + "/"
+
+    source, target = qualify(input_path), qualify(output_path)
+    if source.startswith(target) or target.startswith(source):
+        raise ValueError(f"Input and output paths overlap: {input_path} and {output_path}")
+
+
 def main():
+    args = parse_args()
     spark = SparkSession.builder \
         .appName("MergeParquetFiles") \
         .getOrCreate()
@@ -9,11 +34,11 @@ def main():
     print("Starting Parquet Merge Job")
     print("=" * 50)
     
-    # Input: folder containing multiple parquet files
-    input_path = "gs://aero_data/full_data_new.parquet/"  # Folder with multiple parquet files
-    output_path = "gs://aero_data/full_data_new.parquet"  # Single merged parquet file
-    
+    input_path = args.input
+    output_path = args.output
+
     try:
+        check_paths(spark, input_path, output_path)
         print(f"Reading parquet files from: {input_path}")
         
         # Read all parquet files from the folder

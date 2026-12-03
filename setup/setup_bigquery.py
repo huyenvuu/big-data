@@ -243,7 +243,8 @@ class BigQuerySetup:
         schema: List[bigquery.SchemaField],
         partition_field: str = None,
         clustering_fields: List[str] = None,
-        description: str = ""
+        description: str = "",
+        partition_type: str = bigquery.TimePartitioningType.DAY
     ) -> None:
         """
         Create BigQuery table with specified schema
@@ -263,10 +264,10 @@ class BigQuerySetup:
             # Add partitioning if specified
             if partition_field:
                 table.time_partitioning = bigquery.TimePartitioning(
-                    type_=bigquery.TimePartitioningType.DAY,
+                    type_=partition_type,
                     field=partition_field
                 )
-                logger.info(f"  Partitioning by: {partition_field}")
+                logger.info(f"  Partitioning by: {partition_field} ({partition_type})")
 
             # Add clustering if specified
             if clustering_fields:
@@ -276,6 +277,14 @@ class BigQuerySetup:
             # Create table
             table = self.client.create_table(table, exists_ok=True)
             logger.info(f"✅ Table {table_ref} created or already exists")
+
+            # An existing table is returned unchanged, and partitioning cannot be altered
+            existing = table.time_partitioning
+            if partition_field and existing and existing.type_ != partition_type:
+                logger.warning(
+                    f"⚠️  {table_ref} is partitioned by {existing.type_}, not {partition_type}. "
+                    "Create it again to change that."
+                )
 
         except Exception as e:
             logger.error(f"❌ Error creating table {table_id}: {e}")
@@ -293,8 +302,10 @@ class BigQuerySetup:
             table_id="flights_raw",
             schema=self.get_flights_raw_schema(),
             partition_field="FlightDate",
+            # By month: daily partitions since 1987 would exceed the 10,000 per table limit
+            partition_type=bigquery.TimePartitioningType.MONTH,
             clustering_fields=["Reporting_Airline", "Origin", "Dest"],
-            description="Raw historical flight data from 1987-2024 (CSV files from GCS)"
+            description="Raw historical flight data since 1987"
         )
 
         # 2. Processed flights table (from Kafka stream)
@@ -421,7 +432,9 @@ class BigQuerySetup:
 def main():
     """Main execution function"""
     # Get project ID from environment or use default
-    project_id = os.environ.get("GCP_PROJECT_ID", "double-arbor-475907-s5")
+    project_id = os.environ.get("GCP_PROJECT_ID")
+    if not project_id:
+        raise SystemExit("Set GCP_PROJECT_ID")
     dataset_id = "aero_dataset"
 
     logger.info("="*60)
@@ -455,8 +468,8 @@ def main():
     logger.info("✅ BigQuery setup completed successfully!")
     logger.info("="*60)
     logger.info("\nNext steps:")
-    logger.info("1. Load historical data from GCS:")
-    logger.info("   python setup/load_historical_data.py")
+    logger.info("1. Load the historical data:")
+    logger.info("   python -m batch.load_to_bigquery --master <folder>")
     logger.info("2. Start Kafka producer/consumer for real-time data")
     logger.info("3. Run analytics queries on BigQuery")
     logger.info("="*60 + "\n")

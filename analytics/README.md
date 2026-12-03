@@ -1,106 +1,46 @@
 # Flight Analytics and Visualization
 
-This directory contains analytics and visualization scripts for the AERO flight data project.
+`flight_analytics.py` queries the flight history and draws the charts in `output/`.
 
-## Overview
+## Results in `output/`
 
-The `flight_analytics.py` script performs comprehensive analytics on the historical flight data stored in BigQuery's `flights_raw` table. It generates various queries and creates visualizations based on the data loaded by `load_historical_data.py`.
+Computed with Spark on the local master dataset: **223,888,374 flights, October 1987 to
+December 2024**. 1990-1999 come from the Harvard Dataverse copy of the BTS table
+(see `../docs/lambda_pipeline.md`).
 
-## Features
+| Files | Content |
+|---|---|
+| `delays_by_year` | Delay, volume and cancellation per year; share of delay minutes by cause |
+| `top_airlines`, `top_routes` | The largest airlines and busiest routes |
+| `monthly_trends`, `day_of_week`, `departure_hour` | Seasonal, weekly and daily cycles |
+| `cancellation_analysis` | Cancellation reasons |
+| `table_info.csv` | Size of the analysed data |
 
-The analytics script provides the following analysis:
+## Definitions
 
-1. **Delays by Year**: Trends in flight delays over time, including delay causes
-2. **Top Airlines**: Analysis of airlines by flight volume, delays, and cancellation rates
-3. **Top Routes**: Most popular flight routes and their delay patterns
-4. **Monthly Trends**: Seasonal patterns in flights, delays, and cancellations
-5. **Day of Week Analysis**: Weekly patterns in flight operations
-6. **Cancellation Analysis**: Breakdown of cancellation reasons
+* Delay rate: share of departed flights leaving 15 or more minutes late (`DepDel15`).
+* Delay values are in minutes.
+* Cancellation rate: cancelled flights over scheduled flights.
+* Delay causes exist only for flights arriving 15 or more minutes late, from June 2003.
+  The cause chart starts in 2004, the first full year.
+* Cancellation reason codes start in June 2003. Earlier cancellations are not in the reason charts.
+* Airline and route rankings cover the whole period, so carriers that no longer fly are included.
 
-## Requirements
-
-- Python 3.8+
-- Google Cloud BigQuery access
-- Required packages (from requirements.txt):
-  - google-cloud-bigquery
-  - pandas
-  - matplotlib
-  - seaborn
-
-## Usage
-
-### Basic Usage
+## Run on the local master dataset
 
 ```bash
-python analytics/flight_analytics.py
+python -m analytics.run_local --master /out/history --end-year 2024 --output /out/analytics_full
 ```
 
-### With Custom Parameters
+On a Docker machine with about 8 GB of memory, use
+`PYSPARK_SUBMIT_ARGS="--master local[6] --driver-memory 4g pyspark-shell"`.
+With more parallel tasks, file reads failed with "Cannot allocate memory".
+
+## Run on BigQuery
 
 ```bash
-python analytics/flight_analytics.py \
-    --project-id your-project-id \
-    --dataset-id aero_dataset \
-    --table-id flights_raw \
-    --output-dir analytics/output
+python analytics/flight_analytics.py --project-id <id>     [--dataset-id aero_dataset] [--table-id flights_raw] [--output-dir analytics/output]
 ```
 
-### Command Line Arguments
-
-- `--project-id`: GCP project ID (default: from GCP_PROJECT_ID env var or "double-arbor-475907-s5")
-- `--dataset-id`: BigQuery dataset ID (default: "aero_dataset")
-- `--table-id`: BigQuery table ID (default: "flights_raw")
-- `--output-dir`: Output directory for visualizations (default: "analytics/output")
-
-## Output
-
-The script generates:
-
-1. **Visualizations** (PNG files):
-   - `delays_by_year.png`: Delay trends over time
-   - `top_airlines.png`: Airline performance metrics
-   - `top_routes.png`: Popular routes analysis
-   - `monthly_trends.png`: Seasonal patterns
-   - `day_of_week.png`: Weekly patterns
-   - `cancellation_analysis.png`: Cancellation breakdown
-
-2. **Data Files** (CSV files):
-   - Corresponding CSV files with the raw query results for further analysis
-
-## Example
-
-After running the script, you'll find output in the `analytics/output/` directory:
-
-```
-analytics/output/
-├── delays_by_year.png
-├── delays_by_year.csv
-├── top_airlines.png
-├── top_airlines.csv
-├── top_routes.png
-├── top_routes.csv
-├── monthly_trends.png
-├── monthly_trends.csv
-├── day_of_week.png
-├── day_of_week.csv
-├── cancellation_analysis.png
-└── cancellation_analysis.csv
-```
-
-## Data Source
-
-The analytics script queries the `flights_raw` table which contains historical flight data loaded by `setup/load_historical_data.py`. This table includes:
-
-- Time dimensions (Year, Month, Day of Week, etc.)
-- Airline information
-- Origin and destination airports
-- Delay information (departure, arrival, causes)
-- Cancellation data
-- Flight duration and distance
-
-## Notes
-
-- The script requires the `flights_raw` table to be populated with data first
-- Make sure you have appropriate BigQuery permissions
-- Large datasets may take some time to query
-- Visualizations are saved as high-resolution PNG files (300 DPI)
+The project can also be given as `GCP_PROJECT_ID`. This path has not been run since the
+queries were rewritten.

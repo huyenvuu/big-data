@@ -65,7 +65,9 @@ def full_transform(spark: SparkSession, df: DataFrame) -> DataFrame:
 
 
 def main():
-    project_id = os.environ.get("GCP_PROJECT_ID", "teencare-2026")
+    project_id = os.environ.get("GCP_PROJECT_ID")
+    if not project_id:
+        raise SystemExit("Set GCP_PROJECT_ID")
     dataset_id = "aero_dataset"
 
     jar_path = "./jar"
