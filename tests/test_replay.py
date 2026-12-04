@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 
 from streaming import replay
 
@@ -58,6 +59,30 @@ def test_duplicates_are_extra_copies():
     sent = [m["id"] for m in replay.delivery_order(events(), duplicate_fraction=0.1)]
     assert len(sent) > 200
     assert set(sent) == set(range(200))
+
+
+class FakeProducer:
+    def send(self, topic, key, value):
+        pass
+
+    def flush(self):
+        pass
+
+
+def test_progress_file_follows_the_messages_sent(tmp_path):
+    path = str(tmp_path / "stream" / "replay.json")
+    messages = [{"departure": {"iata": "ATL"}}] * 12000
+    report = replay.progress_file(path, flights=11000, messages=len(messages))
+    seen = []
+
+    def watched(sent):
+        report(sent)
+        with open(path, encoding="utf-8") as f:
+            seen.append(json.load(f))
+
+    replay.send(FakeProducer(), "topic", messages, report=watched)
+    assert [s["sent"] for s in seen] == [5000, 10000, 12000]
+    assert seen[-1] == {"flights": 11000, "messages": 12000, "sent": 12000}
 
 
 def test_marker_is_far_in_the_future():

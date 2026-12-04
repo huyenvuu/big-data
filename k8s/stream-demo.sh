@@ -16,14 +16,23 @@ BOOTSTRAP=kafka-0.kafka.aero.svc.cluster.local:9092
 TOPIC=aviation.replay
 topics() { "${KUBECTL[@]}" exec kafka-0 -- /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 "$@"; }
 
+stage() { # where the run stands, shown by the dashboard
+  "${KUBECTL[@]}" exec deploy/spark-client -- \
+    sh -c "echo '{\"stage\": \"$1\", \"time\": $(date +%s)}' >>/shared/stream/status.jsonl"
+}
+
 "${KUBECTL[@]}" rollout status statefulset kafka --timeout=180s >/dev/null
+"${KUBECTL[@]}" exec deploy/spark-client -- sh -c 'rm -rf /shared/stream && mkdir -p /shared/stream'
+stage topic
+trap 'code=$?; [ "$code" -eq 0 ] || stage failed || true' EXIT
 topics --delete --if-exists --topic "$TOPIC" >/dev/null
 sleep 5
 topics --create --topic "$TOPIC" --partitions 3 --replication-factor 1 >/dev/null
-"${KUBECTL[@]}" exec deploy/spark-client -- rm -rf /shared/stream
 
+stage replay
 "${KUBECTL[@]}" exec deploy/spark-client -- python3 -m streaming.replay --master /data/history \
-  --bootstrap "$BOOTSTRAP" --start "$START" --end "$END" --duplicate-fraction 0.02
+  --bootstrap "$BOOTSTRAP" --start "$START" --end "$END" --duplicate-fraction 0.02 \
+  --progress /shared/stream/replay.json
 
 baseline=()
 if "${KUBECTL[@]}" exec deploy/spark-client -- test -d /shared/serving/batch_route; then
@@ -34,6 +43,7 @@ job() {
     --output /shared/stream --available-now --max-offsets 10000 "${baseline[@]}"
 }
 
+stage stream
 if [ -n "${KILL_EXECUTOR:-}" ]; then
   job &
   running=$!
@@ -45,6 +55,7 @@ if [ -n "${KILL_EXECUTOR:-}" ]; then
   before="$("${KUBECTL[@]}" get pods -l spark-role=executor -o wide)"
   victim="$("${KUBECTL[@]}" get pods -l spark-role=executor -o name | head -1)"
   "${KUBECTL[@]}" delete "$victim" --wait=false
+  stage executor_deleted
   sleep 20
   after="$("${KUBECTL[@]}" get pods -l spark-role=executor -o wide)"
   wait "$running"
@@ -54,6 +65,8 @@ else
   job
 fi
 
+stage verify
 SPARK_CONF="--conf spark.driver.memoryOverhead=1g" bash k8s/submit.sh stream-verify 2 streaming/verify.py \
   --master /data/history --start "$START" --end "$END" --output /shared/stream
+stage done
 "${KUBECTL[@]}" exec deploy/spark-client -- cat /shared/stream/verification.json

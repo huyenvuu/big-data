@@ -130,7 +130,20 @@ def marker(after):
     }
 
 
-def send(producer, topic, messages, rate=0):
+def progress_file(path, flights, messages):
+    """A report for send() that keeps a small JSON file up to date, read by the dashboard."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+
+    def report(sent):
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"flights": flights, "messages": messages, "sent": sent}, f)
+        os.replace(path + ".tmp", path)  # a reader never sees half a file
+
+    report(0)
+    return report
+
+
+def send(producer, topic, messages, rate=0, report=None):
     """Send the messages, at most `rate` per second (0: as fast as possible)."""
     started = time.monotonic()
     for sent, message in enumerate(messages, 1):
@@ -139,9 +152,13 @@ def send(producer, topic, messages, rate=0):
             ahead = sent / rate - (time.monotonic() - started)
             if ahead > 0.05:
                 time.sleep(ahead)
+        if report and sent % 5000 == 0:
+            report(sent)
         if sent % 20000 == 0:
             logger.info("%d messages sent", sent)
     producer.flush()
+    if report:
+        report(len(messages))
     return time.monotonic() - started
 
 
@@ -160,6 +177,7 @@ def main():
     parser.add_argument("--duplicate-fraction", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-marker", action="store_true", help="Leave the last windows open")
+    parser.add_argument("--progress", help="JSON file to keep up to date with the messages sent")
     args = parser.parse_args()
 
     from kafka import KafkaProducer  # kafka-python
@@ -177,7 +195,8 @@ def main():
         linger_ms=20,
     )
     logger.info("Replaying %d flights as %d messages to %s", len(events), len(messages), args.topic)
-    seconds = send(producer, args.topic, messages, args.rate)
+    report = progress_file(args.progress, len(events), len(messages)) if args.progress else None
+    seconds = send(producer, args.topic, messages, args.rate, report)
     if not args.no_marker:
         send(producer, args.topic, [marker(events[-1][0])])
     logger.info("Sent %d messages in %.1f s (%.0f per second)", len(messages), seconds, len(messages) / seconds)

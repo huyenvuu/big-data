@@ -75,6 +75,7 @@ bash k8s/benchmark.sh
 uv run python -m benchmarks.report --results out/cluster/bench/results.jsonl --output docs/cluster
 
 # 4. The speed layer: replay a week into Kafka, compute windows, check them, lose an executor
+#    (the Stream tab of a dashboard with AERO_STREAM on the shared folder shows each step as it runs)
 KILL_EXECUTOR=1 bash k8s/stream-demo.sh
 
 # Spark web UI of every application: http://localhost:18080

@@ -12,6 +12,7 @@ Run: streamlit run dashboard/app.py
 
 import json
 import os
+import time
 
 import altair as alt
 import pandas as pd
@@ -174,10 +175,10 @@ def stream_frame(name):
         return None
 
 
-def progress_frame():
-    path = os.path.join(STREAM, "progress.jsonl")
+def json_lines(name):
+    path = os.path.join(STREAM, name)
     if not os.path.exists(path):
-        return None
+        return []
     rows = []
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -185,15 +186,117 @@ def progress_frame():
                 rows.append(json.loads(line))
             except json.JSONDecodeError:  # the last line may still be being written
                 pass
+    return rows
+
+
+def json_file(name):
+    try:
+        with open(os.path.join(STREAM, name), encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return None
+
+
+def progress_frame():
+    rows = json_lines("progress.jsonl")
     return pd.DataFrame(rows) if rows else None
 
 
-@st.fragment(run_every="10s")
+# The steps of k8s/stream-demo.sh, under the names it writes to status.jsonl
+STEPS = {
+    "topic": "Prepare Kafka topic",
+    "replay": "Replay flights",
+    "stream": "Compute windows",
+    "verify": "Check against batch",
+}
+
+
+def stream_position(replayed, progress):
+    """How far the Spark job has read: (share of the messages, what to say about it)."""
+    total = replayed["messages"] + 1 if replayed else 0  # and the end marker
+    read = 0
+    if progress is not None:
+        read = int(progress.groupby("query")["input_rows"].sum().reindex(
+            ["airport_windows", "airline_windows"], fill_value=0).min())
+    if not read:
+        return 0.0, "Starting the Spark driver and executors"
+    if not total:
+        return 0.0, f"Spark has read {read:,} messages"
+    if read < total:
+        return read / total, f"Spark has read {read:,} of {total:,} messages"
+    return 1.0, "All messages read. Closing the last windows"
+
+
+def run_status(progress):
+    """Where a run of k8s/stream-demo.sh stands. Returns False if there is no run to report."""
+    events = json_lines("status.jsonl")
+    if not events:
+        return False
+    started = {e["stage"]: e["time"] for e in events}
+    current = [e["stage"] for e in events if e["stage"] != "executor_deleted"][-1]
+    now = int(time.time())
+    names = list(STEPS)
+    for i, (column, key) in enumerate(zip(st.columns(len(names)), names)):
+        end = next((started[s] for s in names[i + 1:] + ["done"] if s in started), None)
+        if key not in started:
+            mark, note = "⚪", "waiting"
+        elif end:
+            mark, note = "✅", f"{end - started[key]} s"
+        elif current == "failed":
+            mark, note = "❌", "stopped"
+        else:
+            mark, note = "⏳", f"{max(now - started[key], 0)} s so far"
+        column.markdown(f"{mark} **{STEPS[key]}**  \n{note}")
+
+    replayed = json_file("replay.json")
+    if current == "topic":
+        st.progress(0.0, "Creating an empty topic")
+    elif current == "replay":
+        if replayed and replayed["sent"]:
+            st.progress(
+                replayed["sent"] / replayed["messages"],
+                f"{replayed['sent']:,} of {replayed['messages']:,} messages sent to Kafka "
+                f"({replayed['flights']:,} real flights, some sent twice)",
+            )
+        else:
+            st.progress(0.0, "Reading the flights from the history")
+    elif current == "stream":
+        st.progress(*stream_position(replayed, progress))
+    elif current == "verify":
+        st.progress(1.0, "Computing the same windows in one batch job, to compare them one by one")
+    elif current == "failed":
+        st.error("The run stopped before it finished. The terminal shows why.")
+    elif current == "done":
+        checked = json_file("verification.json")
+        took = started["done"] - events[0]["time"]
+        if checked:
+            airline = checked["airline_windows"]
+            different = checked["windows_that_differ"] + airline["windows_that_differ"]
+            (st.success if different == 0 else st.error)(
+                f"Run finished in {took} s. Compared with batch: {checked['windows_that_differ']:,} of "
+                f"{checked['windows']:,} airport windows and {airline['windows_that_differ']:,} of "
+                f"{airline['windows']:,} airline windows differ."
+            )
+        else:
+            st.success(f"Run finished in {took} s.")
+    if "executor_deleted" in started:
+        st.warning(
+            f"An executor was deleted on purpose {started['executor_deleted'] - events[0]['time']} s "
+            "into the run. Spark replaces it and the job goes on."
+        )
+    return True
+
+
+@st.fragment(run_every="3s")
 def stream_tab():
-    windows = stream_frame("airport_windows")
     progress = progress_frame()
+    running = run_status(progress)
+    windows = stream_frame("airport_windows")
     if windows is None or progress is None:
-        st.info("No streaming results yet. Replay flights and run streaming.window_stats first.")
+        if running:
+            st.caption("The charts appear when the first windows close.")
+        else:
+            st.info("No streaming results yet. Replay flights and run streaming.window_stats first.")
         return
     windows = windows[windows["origin"] != "ZZZ"].copy()
     windows["window_start"] = pd.to_datetime(windows["window_start"], utc=True).dt.tz_localize(None)
@@ -206,7 +309,10 @@ def stream_tab():
     st.caption("One-hour windows by the departure airport's local clock. A window appears once the watermark passes its end.")
 
     busiest = windows.groupby("origin")["flights"].sum().sort_values(ascending=False).head(30).index.tolist()
-    airport = st.selectbox("Airport", busiest)
+    # The list changes while a run goes on; keep the airport that was picked
+    picked = st.session_state.get("picked_airport")
+    airport = st.selectbox("Airport", busiest, index=busiest.index(picked) if picked in busiest else 0)
+    st.session_state["picked_airport"] = airport
     chosen = windows[windows["origin"] == airport].sort_values("window_start")
     for column, title in (("delay15_rate", "Departed 15+ min late (%)"), ("cancel_rate", "Cancelled (%)")):
         data = chosen.assign(percent=100 * chosen[column])
