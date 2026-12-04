@@ -104,7 +104,7 @@ AQE merges the 200 mostly tiny shuffle partitions. The gain is small: the five r
 
 ## Scaling
 
-The daily batch view over the whole history (223.9 million flights):
+The daily batch view over the whole history (236.2 million flights, October 1987 to September 2026):
 
 | Executors (2 cores each) | Median s | Fastest-slowest | Speed-up | Whole job s |
 |---|---|---|---|---|

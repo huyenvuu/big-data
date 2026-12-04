@@ -22,7 +22,7 @@ Each view is defined once, in `us_bearu_monthly/app/sql/`. BigQuery gets it thro
 
 ## Sources of the master dataset
 
-BTS serves every month from 1987-10 to 2024-12 except 1990-1999. Those 120 months
+BTS serves every month from 1987-10 on except 1990-1999. Those 120 months
 (52,694,390 flights) come from the "Data Expo 2009" copy of the same BTS table on Harvard
 Dataverse (doi:10.7910/DVN/HG7NV7, CC0), with the file checksums verified.
 

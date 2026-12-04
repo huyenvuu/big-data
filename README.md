@@ -1,7 +1,7 @@
 # AERO: Air Traffic Exploration & Real-time Orchestration
 
-A lambda-architecture pipeline for US domestic flights: 223.9 million flights from October 1987
-to December 2024 in the batch layer, a Kafka and Spark Structured Streaming speed layer, and a
+A lambda-architecture pipeline for US domestic flights: 236.2 million flights from October 1987
+to September 2026 in the batch layer, a Kafka and Spark Structured Streaming speed layer, and a
 serving layer that joins the two.
 
 ## Architecture
