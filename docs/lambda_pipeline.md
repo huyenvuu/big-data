@@ -40,6 +40,25 @@ the Dataverse copy, and its total for 2000 differs by 0.001%.
 * The consumer writes to a new table, `aviation_flights_us`.
   The old `aviation_flights` table mixes in foreign flights and is no longer written to.
 
+## Windowed statistics on the stream
+
+`streaming/window_stats.py` is a second Spark Structured Streaming job over the same messages.
+
+| Part | How |
+|---|---|
+| Event time | Actual departure; the scheduled time for a cancelled flight. Local clock of the departure airport |
+| Watermark | 30 minutes. A message that is not older than this is always counted; older ones may be dropped, and are counted when they are |
+| Repeats | `dropDuplicatesWithinWatermark` on date, flight, origin and scheduled time |
+| Airports | One-hour tumbling windows |
+| Airlines | Three-hour windows sliding every hour |
+| Alerts | Airport hours with 10+ flights whose delay rate is 25 points, or cancellation rate 10 points, above the airport's usual level in `batch_route` |
+| Output | One Parquet folder per micro-batch, overwritten if Spark repeats the batch |
+
+The live API returns too little for a demonstration, so `streaming/replay.py` sends historical
+flights into a separate topic, `aviation.replay`, and can make a share of them late or repeated.
+`streaming/verify.py` compares the windows with a batch computation of the same flights.
+The job is not part of the VM deployment.
+
 ## Scheduled batch recompute
 
 | Where | How |
@@ -113,6 +132,7 @@ not against a real Google Cloud project. The VM, Cloud Run and the data cost mon
 | `AVIATIONSTACK_API_KEY` | GitHub secret | none, required |
 | `GCS_BUCKET` | GitHub variable | `<project>-aero-data` |
 | `AVIATIONSTACK_POLL_SECONDS` | GitHub variable | `3600` on the VM. Each poll uses one request of your quota |
+| `VM_NAME`, `VM_ZONE` | GitHub variables; shell variables for `provision_gcp.sh` | `aero-speed`, `asia-east2-a` |
 | `AVIATION_TABLE` | `aviation_stack/.env` on the VM, only if you want another table | `<project>.aero_dataset.aviation_flights_us` |
 
 ### Steps

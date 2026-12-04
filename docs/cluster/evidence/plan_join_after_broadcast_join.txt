@@ -1,0 +1,77 @@
+== Physical Plan ==
+AdaptiveSparkPlan (12)
++- HashAggregate (11)
+   +- Exchange (10)
+      +- HashAggregate (9)
+         +- Project (8)
+            +- BroadcastHashJoin Inner BuildRight (7)
+               :- Project (3)
+               :  +- Filter (2)
+               :     +- Scan parquet  (1)
+               +- BroadcastExchange (6)
+                  +- Filter (5)
+                     +- Scan parquet  (4)
+
+
+(1) Scan parquet 
+Output [4]: [Year#5470, Origin#5478, Dest#5480, DepDelay#5483]
+Batched: true
+Location: InMemoryFileIndex [file:/data/history/flights]
+PushedFilters: [IsNotNull(Year), GreaterThanOrEqual(Year,2022), LessThanOrEqual(Year,2024), IsNotNull(Origin), IsNotNull(Dest)]
+ReadSchema: struct<Year:int,Origin:string,Dest:string,DepDelay:double>
+
+(2) Filter
+Input [4]: [Year#5470, Origin#5478, Dest#5480, DepDelay#5483]
+Condition : ((((isnotnull(Year#5470) AND (Year#5470 >= 2022)) AND (Year#5470 <= 2024)) AND isnotnull(Origin#5478)) AND isnotnull(Dest#5480))
+
+(3) Project
+Output [3]: [Origin#5478, Dest#5480, DepDelay#5483]
+Input [4]: [Year#5470, Origin#5478, Dest#5480, DepDelay#5483]
+
+(4) Scan parquet 
+Output [3]: [Origin#5464, Dest#5465, usual_delay#5466]
+Batched: true
+Location: InMemoryFileIndex [file:/shared/bench/route_average]
+PushedFilters: [IsNotNull(Origin), IsNotNull(Dest)]
+ReadSchema: struct<Origin:string,Dest:string,usual_delay:double>
+
+(5) Filter
+Input [3]: [Origin#5464, Dest#5465, usual_delay#5466]
+Condition : (isnotnull(Origin#5464) AND isnotnull(Dest#5465))
+
+(6) BroadcastExchange
+Input [3]: [Origin#5464, Dest#5465, usual_delay#5466]
+Arguments: HashedRelationBroadcastMode(List(input[0, string, false], input[1, string, false]),false), [plan_id=3446]
+
+(7) BroadcastHashJoin
+Left keys [2]: [Origin#5478, Dest#5480]
+Right keys [2]: [Origin#5464, Dest#5465]
+Join type: Inner
+Join condition: None
+
+(8) Project
+Output [3]: [Origin#5478, DepDelay#5483, usual_delay#5466]
+Input [6]: [Origin#5478, Dest#5480, DepDelay#5483, Origin#5464, Dest#5465, usual_delay#5466]
+
+(9) HashAggregate
+Input [3]: [Origin#5478, DepDelay#5483, usual_delay#5466]
+Keys [1]: [Origin#5478]
+Functions [1]: [partial_avg((DepDelay#5483 - usual_delay#5466))]
+Aggregate Attributes [2]: [sum#5543, count#5544L]
+Results [3]: [Origin#5478, sum#5545, count#5546L]
+
+(10) Exchange
+Input [3]: [Origin#5478, sum#5545, count#5546L]
+Arguments: hashpartitioning(Origin#5478, 200), ENSURE_REQUIREMENTS, [plan_id=3451]
+
+(11) HashAggregate
+Input [3]: [Origin#5478, sum#5545, count#5546L]
+Keys [1]: [Origin#5478]
+Functions [1]: [avg((DepDelay#5483 - usual_delay#5466))]
+Aggregate Attributes [1]: [avg((DepDelay#5483 - usual_delay#5466))#5539]
+Results [2]: [Origin#5478, avg((DepDelay#5483 - usual_delay#5466))#5539 AS excess#5540]
+
+(12) AdaptiveSparkPlan
+Output [2]: [Origin#5478, excess#5540]
+Arguments: isFinalPlan=false
+

@@ -17,6 +17,7 @@ COPY jar /app/jar
 
 # Settings and credentials are given at run time, never built into the image
 COPY spark_consumer.py /app/main.py
+COPY flight_schema.py /app/flight_schema.py
 COPY kafka_producer.py /app/producer.py
 COPY us_airports.csv /app/us_airports.csv
 

@@ -1,32 +1,22 @@
+"""Monthly batch endpoint: BTS -> Cloud Storage -> BigQuery flights_raw -> serving layer."""
+
+import logging
 import os
 import tempfile
+import time
 import zipfile
+from typing import List, Optional
 
 import requests
 from bs4 import BeautifulSoup
 from fastapi import APIRouter, HTTPException
-from google.cloud import storage
-
-import logging
-import time
-from typing import List, Optional
-from google.cloud import bigquery
-
 from google.api_core import exceptions
+from google.cloud import bigquery, storage
 
 from app import config, serving_layer
 
 router = APIRouter()
 
-#!/usr/bin/env python3
-"""
-Load Historical Flight Data from GCS to BigQuery
-Loads CSV files from gs://aero_data into BigQuery flights_raw table
-"""
-
-
-
-# Setup logging
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
@@ -187,82 +177,6 @@ class DataLoader:
                 logger.error(f"Job errors: {job.errors}")
             raise
 
-    def load_all_files(
-        self,
-        batch_size: int = 50,
-        write_disposition: str = "WRITE_APPEND"
-    ) -> dict:
-        """
-        Load all CSV files from GCS to BigQuery in batches
-
-        Args:
-            batch_size: Number of files to load per batch
-            write_disposition: How to write data
-
-        Returns:
-            Dictionary with load statistics
-        """
-        # List all CSV files
-        all_files = self.list_csv_files()
-
-        if not all_files:
-            logger.warning("No CSV files found in the bucket")
-            return {"status": "no_files", "total_files": 0}
-
-        logger.info(f"\n{'='*60}")
-        logger.info(f"Loading {len(all_files)} files to {self.table_ref}")
-        logger.info(f"Batch size: {batch_size} files per job")
-        logger.info(f"{'='*60}\n")
-
-        total_stats = {
-            "total_files": len(all_files),
-            "total_rows": 0,
-            "total_bytes": 0,
-            "successful_batches": 0,
-            "failed_batches": 0,
-            "jobs": []
-        }
-
-        # Process files in batches
-        for i in range(0, len(all_files), batch_size):
-            batch = all_files[i:i + batch_size]
-            batch_num = (i // batch_size) + 1
-            total_batches = (len(all_files) + batch_size - 1) // batch_size
-
-            logger.info(f"\n--- Batch {batch_num}/{total_batches} ---")
-            logger.info(f"Files: {len(batch)}")
-            logger.info(f"Range: {os.path.basename(batch[0])} to {os.path.basename(batch[-1])}")
-
-            try:
-                # Only the first batch may truncate; later batches must append
-                disposition = write_disposition if i == 0 else "WRITE_APPEND"
-
-                # Load the batch
-                job = self.load_batch(batch, write_disposition=disposition)
-                stats = self.wait_for_job(job)
-
-                # Update total statistics
-                total_stats["total_rows"] += stats.get("output_rows", 0)
-                total_stats["total_bytes"] += stats.get("input_file_bytes", 0)
-                total_stats["successful_batches"] += 1
-                total_stats["jobs"].append(stats)
-
-            except Exception as e:
-                logger.error(f"❌ Failed to load batch {batch_num}: {e}")
-                total_stats["failed_batches"] += 1
-                if i == 0 and write_disposition == "WRITE_TRUNCATE":
-                    # Appending now would mix new rows into the old, untruncated table
-                    logger.error("Truncating batch failed, stopping. The table was not changed.")
-                    break
-                continue
-
-            # Brief pause between batches
-            if i + batch_size < len(all_files):
-                logger.info("Pausing for 2 seconds before next batch...")
-                time.sleep(2)
-
-        return total_stats
-
     def load_year_range(
         self,
         start_year: int,
@@ -395,88 +309,6 @@ class DataLoader:
         logger.info("="*60 + "\n")
 
 
-def main():
-    """Main execution function"""
-    import argparse
-
-    parser = argparse.ArgumentParser(description='Load historical flight data from GCS to BigQuery')
-    parser.add_argument('--project-id', default=os.environ.get("GCP_PROJECT_ID"),
-                        required=not os.environ.get("GCP_PROJECT_ID"), help='GCP project ID')
-    parser.add_argument('--dataset-id', default='aero_dataset',
-                        help='BigQuery dataset ID')
-    parser.add_argument('--table-id', default='flights_raw',
-                        help='BigQuery table ID')
-    parser.add_argument('--bucket-name', default='aero_data',
-                        help='GCS bucket name')
-    parser.add_argument('--batch-size', type=int, default=50,
-                        help='Number of files to load per batch')
-    parser.add_argument('--start-year', type=int, default=None,
-                        help='Start year (optional, for loading specific year range)')
-    parser.add_argument('--end-year', type=int, default=None,
-                        help='End year (optional, for loading specific year range)')
-    parser.add_argument('--write-mode', choices=['append', 'truncate'], default='append',
-                        help='Write mode: append or truncate')
-
-    args = parser.parse_args()
-
-    logger.info("="*60)
-    logger.info("Historical Data Loader for AERO Project")
-    logger.info("="*60)
-    logger.info(f"Project: {args.project_id}")
-    logger.info(f"Dataset: {args.dataset_id}")
-    logger.info(f"Table: {args.table_id}")
-    logger.info(f"Bucket: gs://{args.bucket_name}")
-    logger.info(f"Batch Size: {args.batch_size} files")
-    logger.info(f"Write Mode: {args.write_mode}")
-    logger.info("="*60 + "\n")
-
-    # Initialize loader
-    loader = DataLoader(
-        project_id=args.project_id,
-        dataset_id=args.dataset_id,
-        table_id=args.table_id,
-        bucket_name=args.bucket_name
-    )
-
-    # Determine write disposition
-    write_disposition = "WRITE_TRUNCATE" if args.write_mode == 'truncate' else "WRITE_APPEND"
-
-    # Load data
-    if args.start_year and args.end_year:
-        logger.info(f"Loading data for years {args.start_year} to {args.end_year}...")
-        stats = loader.load_year_range(
-            start_year=args.start_year,
-            end_year=args.end_year,
-            batch_size=args.batch_size
-        )
-    else:
-        logger.info("Loading all available data...")
-        stats = loader.load_all_files(
-            batch_size=args.batch_size,
-            write_disposition=write_disposition
-        )
-
-    # Print summary
-    loader.print_summary(stats)
-
-    # Success message
-    if stats.get("failed_batches", 0) == 0:
-        logger.info("✅ All batches loaded successfully!")
-    else:
-        logger.warning(f"⚠️  {stats.get('failed_batches', 0)} batches failed")
-
-    logger.info("\nNext steps:")
-    logger.info("1. Query the data:")
-    logger.info(f"   bq query 'SELECT COUNT(*) FROM `{args.project_id}.{args.dataset_id}.{args.table_id}`'")
-    logger.info("2. Run analytics queries")
-    logger.info("3. Create visualizations with the data")
-
-
-if __name__ == "__main__":
-    main()
-
-
-
 def collect_data_to_gcs(year, month, bucket_name: str):
     url = "https://www.transtats.bts.gov/DL_SelectFields.aspx?gnoyr_VQ=FGJ&QO_fu146_anzr=b0-gvzr"
 
@@ -539,8 +371,6 @@ def collect_data_to_gcs(year, month, bucket_name: str):
         form_data["cboPeriod"] = str(month)
         form_data["chkDownloadZip"] = "on"
         form_data["btnDownload"] = "Download"
-
-        import time
 
         download_url = "https://www.transtats.bts.gov/DL_SelectFields.aspx"
         max_attempts = 3
@@ -717,7 +547,7 @@ def collect_next_months(bucket_name: Optional[str] = None):
     if latest is None:
         raise HTTPException(
             status_code=409,
-            detail="flights_raw is empty. Run setup/load_historical_data.py first.",
+            detail="flights_raw is empty. Load the history with batch.load_to_bigquery first.",
         )
 
     year, month = latest

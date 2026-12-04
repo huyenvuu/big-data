@@ -12,11 +12,16 @@ env:
   IMAGE_NAME: us-bearu             # Name for the docker image
   SERVICE_NAME: us-bearu       # Name for the Cloud Run service
 
-  VM_NAME: teencare
-  VM_ZONE: asia-east2-a
+  VM_NAME: ${{ vars.VM_NAME || 'aero-speed' }}
+  VM_ZONE: ${{ vars.VM_ZONE || 'asia-east2-a' }}
 
 jobs:
+  tests:
+    if: ${{ !contains(github.event.head_commit.message, 'skip-deployment') }}
+    uses: ./.github/workflows/tests.yml
+
   cloud-run-deploy:
+    needs: tests
     runs-on: ubuntu-latest
 
     if: ${{ !contains(github.event.head_commit.message, 'skip-deployment') }}
@@ -68,6 +73,7 @@ jobs:
             GCS_BUCKET=${{ vars.GCS_BUCKET || format('{0}-aero-data', secrets.GCP_PROJECT_ID) }}
 
   vm-instance-deploy:
+    needs: tests
     runs-on: ubuntu-latest
 
 

@@ -1,0 +1,20 @@
+case,variant,executors,seconds,median_seconds
+1 file format,before: CSV,2,"[4.3, 4.36, 4.42, 4.63, 4.49]",4.42
+1 file format,after: Parquet,2,"[0.75, 0.63, 0.51, 0.53, 0.55]",0.55
+2 partition pruning,before: unpartitioned,2,"[0.82, 0.79, 0.76, 0.73, 0.87]",0.79
+2 partition pruning,after: by year and month,2,"[3.45, 3.39, 3.35, 3.38, 3.37]",3.38
+2 partition pruning,"diagnosis: listing the files, unpartitioned",2,"[0.26, 0.26, 0.25, 0.27, 0.3]",0.26
+2 partition pruning,"diagnosis: query on listed files, unpartitioned",2,"[0.47, 0.46, 0.57, 0.47, 0.54]",0.47
+2 partition pruning,"diagnosis: listing the files, by year and month",2,"[3.16, 3.22, 3.04, 3.32, 3.09]",3.16
+2 partition pruning,"diagnosis: query on listed files, by year and month",2,"[0.15, 0.14, 0.15, 0.14, 0.16]",0.15
+3 join with route table,before: sort-merge join,2,"[7.16, 6.53, 6.01, 5.68, 5.43]",6.01
+3 join with route table,after: broadcast join,2,"[1.53, 1.61, 1.48, 1.62, 1.47]",1.53
+4 five queries on one subset,before: read each time,2,"[3.13, 2.81, 2.96, 3.24, 3.18]",3.13
+4 five queries on one subset,after: cached once,2,"[9.6, 8.58, 8.84, 8.13, 8.11]",8.58
+4 five queries on one subset,diagnosis: building the cache,2,"[5.84, 6.05, 8.97, 6.68, 7.68]",6.68
+4 five queries on one subset,diagnosis: five queries from a built cache,2,"[3.14, 3.49, 3.29, 3.27, 3.12]",3.27
+5 route view shuffle,"before: 200 partitions, no AQE",2,"[3.87, 3.33, 3.61, 3.27, 3.73]",3.61
+5 route view shuffle,after: adaptive execution,2,"[3.09, 2.99, 3.07, 3.1, 3.01]",3.07
+"scaling: daily view, whole history",1 executors,1,"[9.24, 8.45, 8.62, 8.24, 8.27]",8.45
+"scaling: daily view, whole history",2 executors,2,"[6.18, 6.27, 6.11, 6.02, 5.29]",6.11
+"scaling: daily view, whole history",3 executors,3,"[5.84, 5.88, 5.15, 4.87, 4.45]",5.15

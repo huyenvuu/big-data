@@ -1,10 +1,11 @@
-"""AERO dashboard: the serving layer, the historical analysis and the two models.
+"""AERO dashboard: the serving layer, the stream, the historical analysis and the two models.
 
 Folders are given by environment variables:
   AERO_SERVING    output of serving.local_serving
   AERO_ANALYTICS  output of analytics.run_local
   AERO_ANOMALY    output of ml.anomaly_days
   AERO_MODEL      output of ml.delay_prediction
+  AERO_STREAM     output of streaming.window_stats
 
 Run: streamlit run dashboard/app.py
 """
@@ -20,6 +21,7 @@ SERVING = os.environ.get("AERO_SERVING", "output/serving")
 ANALYTICS = os.environ.get("AERO_ANALYTICS", "analytics/output")
 ANOMALY = os.environ.get("AERO_ANOMALY", "ml/output/anomaly")
 MODEL = os.environ.get("AERO_MODEL", "ml/output/delay_model")
+STREAM = os.environ.get("AERO_STREAM", "output/stream")
 
 # Colour-vision-safe categorical order; a series keeps its colour everywhere
 BLUE, ORANGE, AQUA, YELLOW, MAGENTA = "#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac"
@@ -163,6 +165,95 @@ def live_tab():
                 .properties(height=220),
                 use_container_width=True,
             )
+
+
+def stream_frame(name):
+    try:
+        return pd.read_parquet(os.path.join(STREAM, name))
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+
+
+def progress_frame():
+    path = os.path.join(STREAM, "progress.jsonl")
+    if not os.path.exists(path):
+        return None
+    rows = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:  # the last line may still be being written
+                pass
+    return pd.DataFrame(rows) if rows else None
+
+
+@st.fragment(run_every="10s")
+def stream_tab():
+    windows = stream_frame("airport_windows")
+    progress = progress_frame()
+    if windows is None or progress is None:
+        st.info("No streaming results yet. Replay flights and run streaming.window_stats first.")
+        return
+    windows = windows[windows["origin"] != "ZZZ"].copy()
+    windows["window_start"] = pd.to_datetime(windows["window_start"], utc=True).dt.tz_localize(None)
+    batches = progress[(progress["query"] == "airport_windows") & (progress["input_rows"] > 0)]
+    a, b, c, d = st.columns(4)
+    a.metric("Messages read", f"{batches['input_rows'].sum():,}")
+    b.metric("Departures in closed windows", f"{windows['flights'].sum():,}")
+    c.metric("Dropped as too late", f"{progress.loc[progress['query'] == 'airport_windows', 'dropped_late'].sum():,}")
+    d.metric("Repeated messages removed", f"{progress.loc[progress['query'] == 'airport_windows', 'dropped_duplicates'].sum():,}")
+    st.caption("One-hour windows by the departure airport's local clock. A window appears once the watermark passes its end.")
+
+    busiest = windows.groupby("origin")["flights"].sum().sort_values(ascending=False).head(30).index.tolist()
+    airport = st.selectbox("Airport", busiest)
+    chosen = windows[windows["origin"] == airport].sort_values("window_start")
+    for column, title in (("delay15_rate", "Departed 15+ min late (%)"), ("cancel_rate", "Cancelled (%)")):
+        data = chosen.assign(percent=100 * chosen[column])
+        st.altair_chart(
+            alt.Chart(data, title=f"{airport}: {title}")
+            .mark_line(color=BLUE, point=True)
+            .encode(
+                x=alt.X("window_start:T", title=None),
+                y=alt.Y("percent:Q", title="%"),
+                tooltip=["window_start:T", "flights:Q", alt.Tooltip("percent:Q", format=".1f")],
+            )
+            .properties(height=220),
+            use_container_width=True,
+        )
+
+    found = stream_frame("alerts")
+    st.subheader("Alerts: airport hours far above the airport's usual level")
+    if found is None:
+        st.caption("No alerts. They need the job to be started with --baseline.")
+    else:
+        found = found[found["origin"] != "ZZZ"].copy()
+        found["window_start"] = pd.to_datetime(found["window_start"], utc=True).dt.tz_localize(None)
+        for column in ("delay15_rate", "usual_delay15_rate", "cancel_rate", "usual_cancel_rate"):
+            found[column] *= 100
+        st.dataframe(
+            found.sort_values(["window_start", "flights"], ascending=False)[
+                ["window_start", "origin", "flights", "delay15_rate", "usual_delay15_rate", "cancel_rate", "usual_cancel_rate"]
+            ],
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "window_start": st.column_config.DatetimeColumn("Hour from", format="YYYY-MM-DD HH:mm"),
+                "origin": "Airport",
+                "flights": "Flights",
+                "delay15_rate": st.column_config.NumberColumn("Delayed 15+ (%)", format="%.0f"),
+                "usual_delay15_rate": st.column_config.NumberColumn("Usually (%)", format="%.0f"),
+                "cancel_rate": st.column_config.NumberColumn("Cancelled (%)", format="%.0f"),
+                "usual_cancel_rate": st.column_config.NumberColumn("Usually (%)", format="%.1f"),
+            },
+        )
+
+    st.subheader("Micro-batches")
+    shown = batches.assign(number=range(1, len(batches) + 1))
+    show(
+        line(shown, "number", "rows_per_second", "Rows processed per second", "Rows/s"),
+        line(shown, "number", "state_rows", "Rows held in state", "Rows"),
+    )
 
 
 def history_tab():
@@ -369,9 +460,11 @@ def model_tab():
 
 st.set_page_config(page_title="AERO", layout="wide")
 st.title("AERO: US domestic air traffic")
-live, history, anomalies, model = st.tabs(["Live", "History", "Abnormal days", "Delay prediction"])
+live, stream, history, anomalies, model = st.tabs(["Live", "Stream", "History", "Abnormal days", "Delay prediction"])
 with live:
     live_tab()
+with stream:
+    stream_tab()
 with history:
     history_tab()
 with anomalies:

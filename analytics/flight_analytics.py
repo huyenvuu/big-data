@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """
 Flight Analytics and Visualization Script
-Based on load_historical_data.py structure
 
 This script runs analytics queries on the flights_raw table and creates visualizations.
 """
@@ -498,7 +497,6 @@ def main():
     
     logger.info("="*60)
     logger.info("Flight Analytics and Visualization Script")
-    logger.info("Based on load_historical_data.py")
     logger.info("="*60)
     logger.info(f"Project: {args.project_id}")
     logger.info(f"Dataset: {args.dataset_id}")

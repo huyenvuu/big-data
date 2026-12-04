@@ -1,0 +1,20 @@
+$ kubectl get nodes -o wide
+NAME                 STATUS   ROLES           AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE                         KERNEL-VERSION                      CONTAINER-RUNTIME
+aero-control-plane   Ready    control-plane   42m   v1.32.0   172.24.0.3    <none>        Debian GNU/Linux 12 (bookworm)   6.18.33.2-microsoft-standard-WSL2   containerd://1.7.24
+aero-worker          Ready    <none>          42m   v1.32.0   172.24.0.2    <none>        Debian GNU/Linux 12 (bookworm)   6.18.33.2-microsoft-standard-WSL2   containerd://1.7.24
+aero-worker2         Ready    <none>          42m   v1.32.0   172.24.0.4    <none>        Debian GNU/Linux 12 (bookworm)   6.18.33.2-microsoft-standard-WSL2   containerd://1.7.24
+
+$ kubectl -n aero get pods -o wide
+NAME                              READY   STATUS      RESTARTS   AGE     IP            NODE           NOMINATED NODE   READINESS GATES
+batch-layer-driver                0/1     Completed   0          4m      10.244.2.25   aero-worker    <none>           <none>
+bench-optimizations-driver        0/1     Completed   0          15m     10.244.2.18   aero-worker    <none>           <none>
+bench-prepare-driver              0/1     Completed   0          18m     10.244.2.16   aero-worker    <none>           <none>
+bench-scaling-1-driver            0/1     Completed   0          8m5s    10.244.2.20   aero-worker    <none>           <none>
+bench-scaling-2-driver            0/1     Completed   0          6m34s   10.244.2.21   aero-worker    <none>           <none>
+bench-scaling-3-driver            0/1     Completed   0          5m22s   10.244.2.23   aero-worker    <none>           <none>
+history-server-68fd7d5dd5-lsgh7   1/1     Running     0          19m     10.244.1.17   aero-worker2   <none>           <none>
+kafka-0                           1/1     Running     0          3m17s   10.244.2.27   aero-worker    <none>           <none>
+smoke-driver                      0/1     Error       0          33m     10.244.1.4    aero-worker2   <none>           <none>
+spark-client-76856c8c6c-xvwjr     1/1     Running     0          19m     10.244.1.18   aero-worker2   <none>           <none>
+stream-driver                     0/1     Completed   0          2m33s   10.244.2.28   aero-worker    <none>           <none>
+stream-verify-driver              0/1     Completed   0          46s     10.244.2.30   aero-worker    <none>           <none>

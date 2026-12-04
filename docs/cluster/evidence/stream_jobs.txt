@@ -1,0 +1,12 @@
+2026-12-04 02:55:50,007 INFO Replaying 145318 flights as 148140 messages to aviation.replay
+2026-12-04 02:55:51,488 INFO 20000 messages sent
+2026-12-04 02:55:53,081 INFO 40000 messages sent
+2026-12-04 02:55:54,549 INFO 60000 messages sent
+2026-12-04 02:55:55,880 INFO 80000 messages sent
+2026-12-04 02:55:57,339 INFO 100000 messages sent
+2026-12-04 02:55:58,743 INFO 120000 messages sent
+2026-12-04 02:56:00,861 INFO 140000 messages sent
+2026-12-04 02:56:06,362 INFO Sent 148140 messages in 16.4 s (9059 per second)
+pod "aero-window-stats-b0c4cca23efb2656-exec-1" deleted from aero namespace
+stream: Succeeded after 108 s with 2 executors
+stream-verify: Succeeded after 32 s with 2 executors

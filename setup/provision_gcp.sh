@@ -11,8 +11,8 @@ BUCKET="${GCS_BUCKET:-${PROJECT_ID}-aero-data}"
 DATA_REGION=asia-east2
 REGISTRY_REGION=asia
 REPOSITORY=asia-service
-VM_NAME=teencare
-VM_ZONE=asia-east2-a
+VM_NAME="${VM_NAME:-aero-speed}"
+VM_ZONE="${VM_ZONE:-asia-east2-a}"
 
 gc() { gcloud --project "$PROJECT_ID" "$@"; }
 
@@ -71,5 +71,6 @@ Done. Now, in the GitHub repository (Settings > Secrets and variables > Actions)
             AVIATIONSTACK_API_KEY = <your key>
             GCP_SA_KEY = the content of deployer-key.json, created with
               gcloud iam service-accounts keys create deployer-key.json --iam-account ${DEPLOYER}
-  variable: GCS_BUCKET = ${BUCKET}
+  variables: GCS_BUCKET = ${BUCKET}
+             VM_NAME = ${VM_NAME}, VM_ZONE = ${VM_ZONE}
 EOF

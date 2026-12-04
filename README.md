@@ -1,53 +1,147 @@
 # AERO: Air Traffic Exploration & Real-time Orchestration
 
-## 1. Introduction
-Air travel is a major contributor to global transportation, generating vast amounts of operational and logistical data every day. From flight schedules and delays to passenger volumes and aircraft metrics, the aviation industry produces millions of records annually, offering a valuable resource for data-driven insights and decision-making.
-This project aims to build an automated data pipeline that focuses specifically on air traffic data from the United States—one of the busiest and most complex airspaces in the world. Using Prefect for orchestration, the pipeline collects real-time flight data from external APIs like aviationstack, stores it in Google Cloud Storage (GCS), and loads it into Google BigQuery. Spark is then used to clean and transform the data, preparing it for analysis. The processed information is visualized through interactive dashboards in Looker Studio, allowing users to explore patterns, delays, and trends in air travel. To simulate real-time conditions, the team also integrates Kafka for streaming flight data, enabling near-instantaneous monitoring and analysis.
+A lambda-architecture pipeline for US domestic flights: 223.9 million flights from October 1987
+to December 2024 in the batch layer, a Kafka and Spark Structured Streaming speed layer, and a
+serving layer that joins the two.
 
-## 2. Dataset
-Data is collected from US Bureau of Transportation Website and from Aviation Stack API. In this project, we analyze US air traffic data from 1987 to 2024 and realtime data from API calls.
-Dataset size: over 80GB with approximate 200 million records.
-These are some of the fields in the dataset:
-| Field | Description |
+## Architecture
+
+```mermaid
+flowchart LR
+    BTS["BTS monthly files<br/>(1990-1999: Harvard Dataverse)"]
+    API["AviationStack API"]
+
+    subgraph batch["Batch layer"]
+        MASTER[("Master dataset<br/>Parquet / BigQuery flights_raw")]
+        VIEWS["batch_daily, batch_route,<br/>batch_airport"]
+    end
+
+    subgraph speed["Speed layer"]
+        KAFKA[["Kafka"]]
+        RAW["spark_consumer.py<br/>raw US domestic events"]
+        WIN["window_stats.py<br/>watermark, windows, alerts"]
+    end
+
+    SERVE["Serving views<br/>serving_daily, serving_live_flights"]
+    ML["Analysis, anomaly days,<br/>delay model"]
+    UI["Streamlit dashboard"]
+
+    BTS -- ingest_history.py --> MASTER --> VIEWS --> SERVE
+    API -- kafka_producer.py --> KAFKA
+    MASTER -- "replay.py (demo, load tests)" --> KAFKA
+    KAFKA --> RAW --> SERVE
+    KAFKA --> WIN
+    VIEWS -- "usual rates per airport" --> WIN
+    MASTER --> ML
+    SERVE --> UI
+    WIN --> UI
+    ML --> UI
+```
+
+| Layer | What it does | Code |
+|---|---|---|
+| Batch | Keeps the full history and recomputes the batch views; new months are added monthly | `batch/`, `us_bearu_monthly/`, `flow/` |
+| Speed | Live flights from the API into BigQuery; windowed statistics on the stream | `aviation_stack/`, `streaming/` |
+| Serving | Views defined once in SQL, for BigQuery and Spark | `us_bearu_monthly/app/sql/`, `serving/` |
+| Analysis | Charts over the whole history, abnormal cancellation days, arrival delay prediction | `analytics/`, `ml/` |
+| Presentation | Dashboard with the tabs Live, Stream, History, Abnormal days, Delay prediction | `dashboard/` |
+| Infrastructure | Local Kubernetes cluster, Google Cloud scripts, CI | `k8s/`, `setup/`, `.github/` |
+
+How the layers fit together, and the rules of the serving layer: [docs/lambda_pipeline.md](docs/lambda_pipeline.md).
+
+## Data
+
+| Source | Content |
 |---|---|
-| Year | Year of the flight. Helps in identifying long-term trends or seasonal patterns. |
-| Quarter | Quarter of the year (1–4). Useful for analyzing seasonal variations. |
-| Month | Month of the flight. Allows for monthly breakdown of data. |
-| DayOfMonth | Day of the month when the flight occurred. Useful for precise date-specific analysis. |
-| DayOfWeek | Day of the week (1 = Monday, 7 = Sunday). Important for identifying weekly trends. |
-| FlightDate | Exact date of the flight. A critical field for time-series analysis. |
-| Reporting Airline | Unique carrier code for the reporting airline. Helps distinguish between airlines. |
-| Tail Number | Unique aircraft tail number. Useful for tracking performance by aircraft. |
-| Flight Number | Reporting flight number reported by the airline. Enables tracking individual flights. |
-| OriginAirportID | Unique ID of the origin airport. Essential for identifying departure locations. |
-| OriginCityName | City name of the origin airport. Useful for grouping and summarizing data by city. |
-| DestAirportID | Unique ID of the destination airport. Important for analyzing arrival locations. |
-| DestCityName | City name of the destination airport. Enables grouping data by destination city. |
-| ArrDelay | Arrival delay in minutes. A critical performance metric. |
+| [BTS On-Time Performance](https://www.transtats.bts.gov/) | One row per scheduled flight: date, airline, flight number, airports, scheduled and actual times, delays, cancellations, causes |
+| [Harvard Dataverse, doi:10.7910/DVN/HG7NV7](https://doi.org/10.7910/DVN/HG7NV7) | The same table for 1990-1999, which BTS no longer serves |
+| [AviationStack](https://aviationstack.com/) | Live flight states as JSON |
 
-## 3. Technology and System Architecture
-- **Flows**: Contains Prefect flows that orchestrate the data pipeline.
-- **Kafka**: Implements Kafka producer and consumer scripts for data streaming.
-- **Spark/dbt**: Handles data cleaning and transformation using Spark and dbt.
-- **Docker**: Containerizes the application for easy deployment and scalability.
-- **Scripts**: Includes utility scripts for bootstrapping and loading data.
+## Run on a Kubernetes cluster
 
-## 4. Results
-
-Batch, speed and serving layers, the anomaly detection, the delay model and the dashboard are
-described in [docs/lambda_pipeline.md](docs/lambda_pipeline.md). The results chapter, from a
-local run on 1987-2024, is in [docs/results/](docs/results/results_chapter_preview.pdf).
-
-The links below belong to the original cloud deployment and do not show the changes above.
-
-- [monthly api](https://us-bearu-830457022430.asia-east1.run.app/docs)
-- [realtime: kafka](http://34.92.90.200:9000/)
-- [realtime: spark](http://34.92.90.200:4040)
-- [looker studio](https://lookerstudio.google.com/reporting/081b7d2c-260e-4a14-b09e-cf9e0e2e1da8)
-
-The monthly API requires authentication. The caller needs the Cloud Run Invoker role:
+Needs Docker (about 8 GB of memory), `kubectl`, [kind](https://kind.sigs.k8s.io/) and Python 3.10.
+The commands work in Linux, macOS and Git Bash on Windows.
 
 ```bash
-curl -X POST -H "Authorization: Bearer $(gcloud auth print-identity-token)" \
-  https://us-bearu-830457022430.asia-east1.run.app/api/v1/us_bearu/collect-data/2024/1
+# 1. The master dataset (about 8 GB of downloads, 1.7 GB as Parquet)
+uv sync
+uv run python -m batch.ingest_history --output out/history
+
+# 2. A cluster with one control plane and two workers
+bash k8s/cluster.sh up out/history out/cluster
+
+# 3. Batch measurements, then the batch layer
+bash k8s/benchmark.sh
+uv run python -m benchmarks.report --results out/cluster/bench/results.jsonl --output docs/cluster
+
+# 4. The speed layer: replay a week into Kafka, compute windows, check them, lose an executor
+KILL_EXECUTOR=1 bash k8s/stream-demo.sh
+
+# Spark web UI of every application: http://localhost:18080
+kubectl --context kind-aero -n aero port-forward svc/history-server 18080
+
+bash k8s/cluster.sh down
 ```
+
+Measured results and screenshots: [docs/cluster/](docs/cluster/README.md).
+
+## Run without a cluster
+
+Needs Java 17 and Linux, macOS or WSL (Spark does not write files on plain Windows).
+
+```bash
+uv sync
+docker compose -f aviation_stack/docker-compose.yml up -d     # Zookeeper, Kafka, Kafdrop
+
+# Batch and serving views
+uv run python -m serving.local_serving --master out/history --speed out/aviation_flights_us --output out/serving
+
+# Windowed statistics over replayed flights
+uv run python -m streaming.replay --master out/history --start 2024-07-19 --end 2024-07-20 \
+    --duplicate-fraction 0.02
+PYSPARK_SUBMIT_ARGS="--packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.4 pyspark-shell" \
+    uv run python -m streaming.window_stats --output out/stream \
+    --baseline out/serving/batch_route --available-now
+uv run python -m streaming.verify --master out/history --start 2024-07-19 --end 2024-07-20 --output out/stream
+
+# Analysis and models
+uv run python -m analytics.run_local --master out/history --end-year 2024 --output out/analytics
+uv run python -m ml.anomaly_days --master out/history --end-year 2024 --output out/anomaly
+PYSPARK_SUBMIT_ARGS="--driver-memory 5g pyspark-shell" \
+    uv run python -m ml.delay_prediction --master out/history --output out/delay_model
+
+# Dashboard on http://localhost:8501
+docker build -t aero-dashboard dashboard
+docker run -p 8501:8501 -v "$PWD/out:/out" \
+    -e AERO_SERVING=/out/serving -e AERO_STREAM=/out/stream -e AERO_ANALYTICS=/out/analytics \
+    -e AERO_ANOMALY=/out/anomaly -e AERO_MODEL=/out/delay_model aero-dashboard
+```
+
+## Live data and Google Cloud
+
+Copy `aviation_stack/.env.example` to `aviation_stack/.env` and add an AviationStack key.
+Deploying the API to Cloud Run and the speed layer to a VM is described in
+[docs/lambda_pipeline.md](docs/lambda_pipeline.md#deploying-to-google-cloud).
+Those steps have only been checked locally.
+
+## Tests
+
+```bash
+uv sync
+uv run pytest        # needs Java 17
+```
+
+They cover ingestion, the serving SQL, the streaming job (late and repeated messages), the monthly
+API with stand-ins for Google Cloud, and the two models. GitHub Actions runs them on every push
+and before any deployment (`.github/workflows/tests.yml`).
+
+## Results
+
+* Analysis of 1987-2024, abnormal days and the delay model: [docs/results/](docs/results/results_chapter_preview.pdf)
+* Cluster measurements and streaming checks: [docs/cluster/](docs/cluster/README.md)
+
+`report.pdf` and `slides.pdf` describe an earlier version of the project.
+
+## License
+
+See [LICENSE](LICENSE).

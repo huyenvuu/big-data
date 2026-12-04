@@ -1,0 +1,6 @@
+bench-prepare: Succeeded after 232 s with 2 executors
+bench-optimizations: Succeeded after 419 s with 2 executors
+bench-scaling-1: Succeeded after 93 s with 1 executors
+bench-scaling-2: Succeeded after 70 s with 2 executors
+bench-scaling-3: Succeeded after 81 s with 3 executors
+batch-layer: Succeeded after 48 s with 3 executors

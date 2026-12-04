@@ -18,3 +18,7 @@ Results
 .env
 
 .credentials.json
+
+# local data and results
+/out/
+.pytest_cache/
