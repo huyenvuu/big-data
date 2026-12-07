@@ -41,6 +41,7 @@ stage() { # where the run stands, shown by the dashboard
 "${KUBECTL[@]}" rollout status statefulset kafka --timeout=180s >/dev/null
 "${KUBECTL[@]}" exec deploy/spark-client -- sh -c 'rm -rf /shared/stream && mkdir -p /shared/stream'
 stage topic
+# shellcheck disable=SC2154 # code is set inside the trap
 trap 'code=$?; [ "$code" -eq 0 ] || stage failed || true' EXIT
 if [ -n "${HDFS:-}" ]; then # the topic starts empty, so the checkpoint must too
   "${KUBECTL[@]}" exec deploy/hdfs-client -- hdfs dfs -rm -r -f -skipTrash /checkpoints/stream >/dev/null
@@ -135,5 +136,5 @@ fi
 stage verify
 SPARK_CONF="$MEMORY --conf spark.driver.memoryOverhead=1g" bash k8s/submit.sh stream-verify 2 streaming/verify.py \
   --master "$MASTER" --start "$START" --end "$END" --output /shared/stream "${store[@]}"
-stage done
+stage "done"
 "${KUBECTL[@]}" exec deploy/spark-client -- cat /shared/stream/verification.json

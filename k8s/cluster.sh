@@ -28,7 +28,8 @@ up() {
   [ -d "$master/flights" ] || { echo "$master has no flights/ folder (run batch.ingest_history first)" >&2; exit 1; }
   mkdir -p "$shared/spark-events"
 
-  if ! "$KIND" get clusters | grep -qx aero; then
+  clusters="$("$KIND" get clusters 2>/dev/null || true)"
+  if ! grep -qx aero <<<"$clusters"; then
     local config
     config="$(mktemp)"
     sed "s|SHARED_DIR|$(host_path "$shared")|" k8s/kind-cluster.yaml >"$config"

@@ -8,7 +8,7 @@ This script runs analytics queries on the flights_raw table and creates visualiz
 import os
 import logging
 import argparse
-from typing import Dict, Any, Optional
+from typing import Dict, Any
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
@@ -40,7 +40,7 @@ CHART_STYLE = {
 
 class FlightAnalytics:
     """Analytics and visualization for historical flight data"""
-    
+
     def __init__(
         self,
         project_id: str,
@@ -49,7 +49,7 @@ class FlightAnalytics:
     ):
         """
         Initialize analytics engine
-        
+
         Args:
             project_id: GCP project ID
             dataset_id: BigQuery dataset ID
@@ -59,20 +59,20 @@ class FlightAnalytics:
         self.dataset_id = dataset_id
         self.table_id = table_id
         self.table_ref = f"{project_id}.{dataset_id}.{table_id}"
-        
+
         # Initialize BigQuery client
         self.bq_client = bigquery.Client(project=project_id)
-        
+
         # Set visualization style
         sns.set_style("whitegrid")
         plt.rcParams.update(CHART_STYLE)
-        
+
         logger.info(f"Analytics initialized for {self.table_ref}")
-    
+
     def get_table_info(self) -> Dict[str, Any]:
         """
         Get basic table information
-        
+
         Returns:
             Dictionary with table statistics
         """
@@ -87,7 +87,7 @@ class FlightAnalytics:
             COUNT(DISTINCT Dest) as unique_destinations
         FROM `{self.table_ref}`
         """
-        
+
         try:
             result = self.bq_client.query(query).to_dataframe()
             info = result.to_dict('records')[0]
@@ -96,7 +96,7 @@ class FlightAnalytics:
         except Exception as e:
             logger.error(f"Error getting table info: {e}")
             return {}
-    
+
     def _run(self, query: str, label: str) -> pd.DataFrame:
         """Run a query and return an empty frame if it fails"""
         try:
@@ -391,7 +391,7 @@ class FlightAnalytics:
         fig = plt.figure(figsize=(14, 9))
         grid = fig.add_gridspec(2, 1, height_ratios=[1, 1.6])
         ax = fig.add_subplot(grid[0])
-        self._bars(ax, total.index, total / 1e6, f"Coded cancellations by reason, since June 2003",
+        self._bars(ax, total.index, total / 1e6, "Coded cancellations by reason, since June 2003",
                    "Million", horizontal=True)
         for i, value in enumerate(total):
             ax.annotate(f"{100 * value / total.sum():.1f}%", (value / 1e6, i), xytext=(4, 0),
@@ -404,43 +404,43 @@ class FlightAnalytics:
     def generate_all_visualizations(self, output_dir: str = "analytics/output") -> Dict[str, Any]:
         """
         Generate all analytics queries and visualizations
-        
+
         Args:
             output_dir: Output directory for visualizations
-            
+
         Returns:
             Dictionary with summary statistics
         """
         import os
         os.makedirs(output_dir, exist_ok=True)
-        
+
         logger.info("="*60)
         logger.info("Starting Flight Analytics and Visualization")
         logger.info("="*60)
-        
+
         # Get table info
         table_info = self.get_table_info()
-        
+
         # Run queries
         logger.info("\n1. Querying delays by year...")
         delays_by_year = self.query_delays_by_year()
-        
+
         logger.info("2. Querying top airlines...")
         top_airlines = self.query_top_airlines_by_delays()
-        
+
         logger.info("3. Querying top routes...")
         top_routes = self.query_top_routes()
-        
+
         logger.info("4. Querying monthly trends...")
         monthly_trends = self.query_monthly_trends()
-        
+
         logger.info("5. Querying day of week analysis...")
         day_of_week = self.query_day_of_week_analysis()
         departure_hour = self.query_departure_hour()
-        
+
         logger.info("6. Querying cancellation analysis...")
         cancellation_analysis = self.query_cancellation_analysis()
-        
+
         # Generate visualizations
         logger.info("\nGenerating visualizations...")
         self.plot_delays_by_year(delays_by_year, f"{output_dir}/delays_by_year.png")
@@ -450,7 +450,7 @@ class FlightAnalytics:
         self.plot_day_of_week_analysis(day_of_week, f"{output_dir}/day_of_week.png")
         self.plot_cancellation_analysis(cancellation_analysis, f"{output_dir}/cancellation_analysis.png")
         self.plot_departure_hour(departure_hour, f"{output_dir}/departure_hour.png")
-        
+
         # Save data to CSV for further analysis
         logger.info("\nSaving query results to CSV...")
         delays_by_year.to_csv(f"{output_dir}/delays_by_year.csv", index=False)
@@ -461,7 +461,7 @@ class FlightAnalytics:
         cancellation_analysis.to_csv(f"{output_dir}/cancellation_analysis.csv", index=False)
         departure_hour.to_csv(f"{output_dir}/departure_hour.csv", index=False)
         pd.DataFrame([table_info]).to_csv(f"{output_dir}/table_info.csv", index=False)
-        
+
         # Create summary
         summary = {
             "table_info": table_info,
@@ -469,15 +469,15 @@ class FlightAnalytics:
             "output_directory": output_dir,
             "generation_time": datetime.now().isoformat()
         }
-        
+
         logger.info("\n" + "="*60)
         logger.info("Analytics and Visualization Complete!")
         logger.info("="*60)
         logger.info(f"Output directory: {output_dir}")
-        logger.info(f"Total visualizations: 7")
+        logger.info("Total visualizations: 7")
         logger.info(f"Table rows analyzed: {table_info.get('total_rows', 'N/A'):,}")
         logger.info("="*60)
-        
+
         return summary
 
 
@@ -492,9 +492,9 @@ def main():
                         help='BigQuery table ID')
     parser.add_argument('--output-dir', default='analytics/output',
                         help='Output directory for visualizations')
-    
+
     args = parser.parse_args()
-    
+
     logger.info("="*60)
     logger.info("Flight Analytics and Visualization Script")
     logger.info("="*60)
@@ -503,17 +503,17 @@ def main():
     logger.info(f"Table: {args.table_id}")
     logger.info(f"Output Directory: {args.output_dir}")
     logger.info("="*60 + "\n")
-    
+
     # Initialize analytics
     analytics = FlightAnalytics(
         project_id=args.project_id,
         dataset_id=args.dataset_id,
         table_id=args.table_id
     )
-    
+
     # Generate all visualizations
     summary = analytics.generate_all_visualizations(output_dir=args.output_dir)
-    
+
     logger.info("\nSummary:")
     logger.info(f"  Table Info: {summary.get('table_info', {})}")
     logger.info(f"  Visualizations Created: {summary.get('total_visualizations', 0)}")

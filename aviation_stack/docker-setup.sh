@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 if command -v docker &> /dev/null; then
     echo "Docker is already installed. Skipping installation."
 else
@@ -8,9 +9,9 @@ else
     curl -fsSL https://download.docker.com/linux/debian/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
     sudo chmod a+r /etc/apt/keyrings/docker.gpg
 
-    echo \
-      "deb [arch="$(dpkg --print-architecture)" signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian \
-      "$(. /etc/os-release && echo "$VERSION_CODENAME")" stable" | \
+    arch="$(dpkg --print-architecture)"
+    codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+    echo "deb [arch=$arch signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian $codename stable" |
       sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
 
     # 4. Install Docker Engine and Compose Plugin

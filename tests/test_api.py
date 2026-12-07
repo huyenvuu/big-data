@@ -31,8 +31,8 @@ class Loader:
 def run(monkeypatch):
     def run(loader, published=()):
         monkeypatch.setattr(us_bearu, "make_loader", lambda bucket=None: loader)
-        monkeypatch.setattr(us_bearu, "count_month_rows", lambda l, y, m: l.rows.get((y, m), 0))
-        monkeypatch.setattr(us_bearu, "latest_loaded_month", lambda l: max(l.rows) if l.rows else None)
+        monkeypatch.setattr(us_bearu, "count_month_rows", lambda ld, y, m: ld.rows.get((y, m), 0))
+        monkeypatch.setattr(us_bearu, "latest_loaded_month", lambda ld: max(ld.rows) if ld.rows else None)
         monkeypatch.setattr(us_bearu, "is_published", lambda y, m: (y, m) in published)
         monkeypatch.setattr(us_bearu, "collect_data_to_gcs", lambda y, m, bucket: f"gs://b/{y}_{m:02d}.csv")
         monkeypatch.setattr(us_bearu.serving_layer, "refresh", lambda *a: {"refreshed": True})

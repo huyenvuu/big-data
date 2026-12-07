@@ -26,8 +26,19 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest==8.3.4",
+    "ruff>=0.6",
+    "streamlit==1.40.2",  # the dashboard tests; the same versions as dashboard/requirements.txt
+    "altair==5.5.0",
     "httpx>=0.27",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+extend-exclude = ["docs/results/make_figures.py"]
+
+[tool.ruff.lint]
+# Errors, pyflakes and whitespace: bugs and noise, not style opinions
+select = ["E", "F", "W"]

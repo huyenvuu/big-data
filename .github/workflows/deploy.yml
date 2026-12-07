@@ -1,8 +1,9 @@
 name: Deploy to Cloud Run
 
+# The Google Cloud deployment is manual: the project runs on a local cluster, so a push
+# to main must not need cloud credentials. Run it from the Actions tab when wanted.
 on:
-  push:
-    branches: [ "main" ]
+  workflow_dispatch:
 
 env:
   PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
