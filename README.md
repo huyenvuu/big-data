@@ -171,9 +171,22 @@ uv sync
 uv run pytest        # needs Java 17
 ```
 
-They cover ingestion, the serving SQL, the streaming job (late and repeated messages), the monthly
-API with stand-ins for Google Cloud, and the two models. GitHub Actions runs them on every push
-and before any deployment (`.github/workflows/tests.yml`).
+They cover ingestion, the serving SQL, the streaming job (late and repeated messages), what is
+written to Cassandra, the monthly API with stand-ins for Google Cloud, the dashboard, the Looker
+Studio export and the two models. `uv.lock` pins every version. Lint:
+
+```bash
+uv run ruff check .
+shellcheck -S warning $(git ls-files '*.sh')
+```
+
+GitHub Actions runs the tests and both linters on every push (`.github/workflows/tests.yml`).
+The Google Cloud deployment (`.github/workflows/deploy.yml`) only runs when started by hand.
+
+## Looker Studio report
+
+`python -m looker.export` turns the results into flat tables for a Google Sheet that Looker Studio
+reads, with no BigQuery and no billing. Steps and chart layout: [looker/README.md](looker/README.md).
 
 ## Results
 
