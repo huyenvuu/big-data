@@ -10,12 +10,14 @@ Repeated messages about one departure are counted once.
 
 A window is written when the watermark passes its end. Each micro-batch writes its own
 folder and overwrites it if Spark runs the batch again after a failure, so a restart from
-the checkpoint does not duplicate results.
+the checkpoint does not duplicate results. With --cassandra the same rows also go to the
+tables of streaming/cassandra_schema.cql, where writing a window again replaces it.
 
 Usage:
   python -m streaming.window_stats --topic aviation.replay --output /out/stream \
       --baseline /out/serving/batch_route
-Needs the package org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.4.
+Needs the package org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.4, and for --cassandra
+com.datastax.spark:spark-cassandra-connector-assembly_2.12:3.5.1.
 """
 
 import argparse
@@ -41,6 +43,7 @@ ALERT_DELAY_EXCESS = 0.25
 ALERT_CANCEL_EXCESS = 0.10
 # Identifies one departure across repeated messages
 FLIGHT_KEY = ["flight_date", "flight", "origin", "scheduled"]
+KEYSPACE = "aero"  # in Cassandra, see cassandra_schema.cql
 
 
 def departures(events: DataFrame, airports) -> DataFrame:
@@ -119,30 +122,41 @@ def alerts(windows: DataFrame, baseline: DataFrame) -> DataFrame:
     )
 
 
-def batch_writer(output, name, baseline=None):
-    """foreachBatch sink: one folder per micro-batch, overwritten if the batch is repeated."""
+def to_cassandra(rows: DataFrame, table):
+    rows.write.format("org.apache.spark.sql.cassandra").options(keyspace=KEYSPACE, table=table).mode("append").save()
+
+
+def batch_writer(output, name, baseline=None, cassandra=False):
+    """foreachBatch sink: one folder per micro-batch, overwritten if the batch is repeated.
+
+    With cassandra, the rows also go to the table of the same name.
+    """
 
     def write(rows, batch_id):
         rows.persist()
         if not rows.isEmpty():
             folder = f"batch_id={batch_id:08d}"
             rows.coalesce(1).write.mode("overwrite").parquet(os.path.join(output, name, folder))
+            if cassandra:
+                to_cassandra(rows, name)
             if baseline is not None:
                 found = alerts(rows, baseline)
                 if not found.isEmpty():
                     found.coalesce(1).write.mode("overwrite").parquet(os.path.join(output, "alerts", folder))
+                    if cassandra:
+                        to_cassandra(found, "alerts")
         rows.unpersist()
 
     return write
 
 
-def start_queries(flights, output, checkpoint, baseline=None, trigger=None):
+def start_queries(flights, output, checkpoint, baseline=None, trigger=None, cassandra=False):
     """Start both windowed queries. trigger is the keyword arguments of DataStreamWriter.trigger."""
     queries = []
     for name, build, usual in (("airport_windows", airport_windows, baseline), ("airline_windows", airline_windows, None)):
         writer = (
             build(flights).writeStream.queryName(name).outputMode("append")
-            .foreachBatch(batch_writer(output, name, usual))
+            .foreachBatch(batch_writer(output, name, usual, cassandra))
             .option("checkpointLocation", os.path.join(checkpoint, name))
         )
         if trigger:
@@ -211,15 +225,18 @@ def main():
     parser.add_argument("--max-offsets", type=int, default=0, help="Most messages per micro-batch")
     parser.add_argument("--available-now", action="store_true", help="Process what is in the topic, then stop")
     parser.add_argument("--duration", type=int, default=0, help="Stop after this many seconds")
+    parser.add_argument("--cassandra", help="Cassandra host that serves the results as well")
     args = parser.parse_args()
 
-    spark = (
+    builder = (
         SparkSession.builder.appName("aero-window-stats")
         # Timestamps carry the airport's local clock labelled +00:00; keep it as it is
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.shuffle.partitions", os.environ.get("AERO_STREAM_PARTITIONS", "8"))
-        .getOrCreate()
     )
+    if args.cassandra:
+        builder = builder.config("spark.cassandra.connection.host", args.cassandra)
+    spark = builder.getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
     os.makedirs(args.output, exist_ok=True)
 
@@ -237,7 +254,8 @@ def main():
     baseline = airport_baseline(spark.read.parquet(args.baseline)).cache() if args.baseline else None
     trigger = {"availableNow": True} if args.available_now else {"processingTime": args.trigger}
     queries = start_queries(
-        flights, args.output, args.checkpoint or os.path.join(args.output, "checkpoint"), baseline, trigger
+        flights, args.output, args.checkpoint or os.path.join(args.output, "checkpoint"), baseline, trigger,
+        bool(args.cassandra),
     )
     follow(queries, os.path.join(args.output, "progress.jsonl"), args.duration)
     for query in queries:

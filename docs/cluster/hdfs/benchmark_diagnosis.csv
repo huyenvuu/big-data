@@ -1,0 +1,9 @@
+case,measured,seconds
+2 partition pruning,"listing the files, unpartitioned",0.06
+2 partition pruning,"query on listed files, unpartitioned",0.26
+2 partition pruning,"listing the files, by year and month",0.19
+2 partition pruning,"query on listed files, by year and month",0.15
+4 five queries on one subset,building the cache,6.6
+4 five queries on one subset,five queries from a built cache,2.91
+6 small files,listing 468 monthly files,0.24
+6 small files,listing 14 merged files,0.06

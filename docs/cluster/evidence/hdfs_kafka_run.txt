@@ -1,0 +1,54 @@
+2026-12-04 08:14:03,549 INFO Replaying 145318 flights as 148140 messages to aviation.replay
+2026-12-04 08:14:10,213 INFO 20000 messages sent
+2026-12-04 08:14:16,865 INFO 40000 messages sent
+2026-12-04 08:14:19,596 WARNING <Sender client_id=kafka-python-producer-1 transactional_id=None>: Got error produce response on topic-partition TopicPartition(topic='aviation.replay', partition=2), retrying (inf attempts left). Error: <class 'kafka.errors.NotLeaderForPartitionError'>
+2026-12-04 08:14:21,541 WARNING Node 3 connection failed -- refreshing metadata
+2026-12-04 08:14:23,534 INFO 60000 messages sent
+2026-12-04 08:14:30,236 INFO 80000 messages sent
+2026-12-04 08:14:36,874 INFO 100000 messages sent
+2026-12-04 08:14:43,537 INFO 120000 messages sent
+2026-12-04 08:14:50,200 INFO 140000 messages sent
+2026-12-04 08:14:52,930 INFO Sent 148140 messages in 49.4 s (3001 per second)
+Before:
+Topic: aviation.replay	TopicId: uNYwErhFQBa7UojSBbq4_Q	PartitionCount: 3	ReplicationFactor: 3	Configs: min.insync.replicas=2
+	Topic: aviation.replay	Partition: 0	Leader: 1	Replicas: 1,2,3	Isr: 1,2,3
+	Topic: aviation.replay	Partition: 1	Leader: 2	Replicas: 2,3,1	Isr: 2,3,1
+	Topic: aviation.replay	Partition: 2	Leader: 3	Replicas: 3,1,2	Isr: 3,1,2
+Broker kafka-2 killed:
+Topic: aviation.replay	TopicId: uNYwErhFQBa7UojSBbq4_Q	PartitionCount: 3	ReplicationFactor: 3	Configs: min.insync.replicas=2
+	Topic: aviation.replay	Partition: 0	Leader: 1	Replicas: 1,2,3	Isr: 1,2
+	Topic: aviation.replay	Partition: 1	Leader: 2	Replicas: 2,3,1	Isr: 2,1
+	Topic: aviation.replay	Partition: 2	Leader: 1	Replicas: 3,1,2	Isr: 1,2
+After it came back:
+Topic: aviation.replay	TopicId: uNYwErhFQBa7UojSBbq4_Q	PartitionCount: 3	ReplicationFactor: 3	Configs: min.insync.replicas=2
+	Topic: aviation.replay	Partition: 0	Leader: 1	Replicas: 1,2,3	Isr: 1,2,3
+	Topic: aviation.replay	Partition: 1	Leader: 2	Replicas: 2,3,1	Isr: 2,1,3
+	Topic: aviation.replay	Partition: 2	Leader: 1	Replicas: 3,1,2	Isr: 1,2,3
+Sent: 148140 messages and 1 end marker. In the topic: 148141
+pod "aero-window-stats-734802a2401f14fc-exec-1" deleted from aero namespace
+stream: Succeeded after 191 s with 2 executors
+Executors before deleting pod/aero-window-stats-734802a2401f14fc-exec-1:
+NAME                                        READY   STATUS    RESTARTS   AGE   IP            NODE           NOMINATED NODE   READINESS GATES
+aero-window-stats-734802a2401f14fc-exec-1   1/1     Running   0          67s   10.244.2.32   aero-worker    <none>           <none>
+aero-window-stats-734802a2401f14fc-exec-2   1/1     Running   0          66s   10.244.1.40   aero-worker2   <none>           <none>
+Executors 20 s later:
+NAME                                        READY   STATUS    RESTARTS   AGE   IP            NODE           NOMINATED NODE   READINESS GATES
+aero-window-stats-734802a2401f14fc-exec-2   1/1     Running   0          88s   10.244.1.40   aero-worker2   <none>           <none>
+aero-window-stats-734802a2401f14fc-exec-3   1/1     Running   0          19s   10.244.2.33   aero-worker    <none>           <none>
+stream-verify: Succeeded after 158 s with 2 executors
+{
+  "windows": 22230,
+  "windows_that_differ": 0,
+  "batch_flights": 145318,
+  "stream_flights": 145318,
+  "windows_over_counted": 0,
+  "missing_flights": 0,
+  "airline_windows": {
+    "windows": 2555,
+    "windows_that_differ": 0,
+    "batch_flights": 435954,
+    "stream_flights": 435954,
+    "windows_over_counted": 0
+  },
+  "dropped_late_by_watermark": 0
+}

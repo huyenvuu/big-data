@@ -45,6 +45,7 @@ flowchart LR
 | Serving | Views defined once in SQL, for BigQuery and Spark | `us_bearu_monthly/app/sql/`, `serving/` |
 | Analysis | Charts over the whole history, abnormal cancellation days, arrival delay prediction | `analytics/`, `ml/` |
 | Presentation | Dashboard with the tabs Live, Stream, History, Abnormal days, Delay prediction | `dashboard/` |
+| Storage | HDFS for the history and the stream checkpoint, Cassandra for the stream's results | `k8s/hdfs*.yaml`, `streaming/cassandra_schema.cql` |
 | Infrastructure | Local Kubernetes cluster, Google Cloud scripts, CI | `k8s/`, `setup/`, `.github/` |
 
 How the layers fit together, and the rules of the serving layer: [docs/lambda_pipeline.md](docs/lambda_pipeline.md).
@@ -62,6 +63,25 @@ How the layers fit together, and the rules of the serving layer: [docs/lambda_pi
 Needs Docker (about 8 GB of memory), `kubectl`, [kind](https://kind.sigs.k8s.io/) and Python 3.10.
 The commands work in Linux, macOS and Git Bash on Windows.
 
+```mermaid
+flowchart LR
+    subgraph cluster["kind cluster: 1 control plane, 2 workers"]
+        K[["Kafka<br/>3 brokers, 3 copies"]]
+        S["Spark on Kubernetes<br/>replay, window_stats, verify"]
+        H[("HDFS<br/>1 NameNode, 3 DataNodes")]
+        C[("Cassandra<br/>serving store")]
+    end
+    D["Streamlit dashboard"]
+    S -- reads history, keeps checkpoint --> H
+    S -- replay --> K --> S
+    S -- upserts windows --> C
+    C -- one partition per question --> D
+    S -- Parquet --> D
+```
+
+HDFS and Cassandra do not fit together with Kafka and Spark in 8 GB, so one runs at a time:
+`bash k8s/mode.sh hdfs` or `bash k8s/mode.sh serving`.
+
 ```bash
 # 1. The master dataset (about 8 GB of downloads, 1.7 GB as Parquet)
 uv sync
@@ -77,11 +97,30 @@ uv run python -m benchmarks.report --results out/cluster/bench/results.jsonl --o
 # 4. The speed layer: replay a week into Kafka, compute windows, check them, lose an executor
 #    (the Stream tab of a dashboard with AERO_STREAM on the shared folder shows each step as it runs)
 KILL_EXECUTOR=1 bash k8s/stream-demo.sh
+KILL_BROKER=1 KILL_EXECUTOR=1 bash k8s/stream-demo.sh    # also kill a Kafka broker during the replay
+
+# 5a. HDFS mode: the history and the checkpoint in HDFS, and a DataNode lost on purpose
+bash k8s/hdfs.sh up
+HDFS=1 KILL_BROKER=1 KILL_EXECUTOR=1 bash k8s/stream-demo.sh
+bash k8s/hdfs-demo.sh
+HDFS=1 bash k8s/benchmark.sh                             # the batch measurements on HDFS
+
+# 5b. Serving mode: the results in Cassandra, read by the dashboard
+bash k8s/mode.sh serving      # stops HDFS (its data stays), starts Cassandra
+bash k8s/cassandra.sh up
+CASSANDRA=1 KILL_BROKER=1 KILL_EXECUTOR=1 bash k8s/stream-demo.sh
 
 # Spark web UI of every application: http://localhost:18080
 kubectl --context kind-aero -n aero port-forward svc/history-server 18080
 
 bash k8s/cluster.sh down
+```
+
+To show the Cassandra results in the dashboard, run it on the cluster's Docker network:
+
+```bash
+docker run --network kind -p 8501:8501 -v "$PWD/out:/out" \
+    -e AERO_STREAM=/out/cluster/stream -e AERO_CASSANDRA=aero-control-plane:30942 aero-dashboard
 ```
 
 Measured results and screenshots: [docs/cluster/](docs/cluster/README.md).
@@ -139,7 +178,8 @@ and before any deployment (`.github/workflows/tests.yml`).
 ## Results
 
 * Analysis of 1987-2024, abnormal days and the delay model: [docs/results/](docs/results/results_chapter_preview.pdf)
-* Cluster measurements and streaming checks: [docs/cluster/](docs/cluster/README.md)
+* Cluster measurements, failure tests of Kafka, HDFS and Spark, and the Cassandra serving store:
+  [docs/cluster/](docs/cluster/README.md)
 
 `report.pdf` and `slides.pdf` describe an earlier version of the project.
 

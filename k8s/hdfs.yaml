@@ -1,0 +1,216 @@
+# HDFS for the master dataset and the streaming checkpoint: one NameNode and one DataNode per
+# node of the cluster. Blocks are kept twice, so one DataNode can be lost.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hadoop-conf
+  namespace: aero
+data:
+  core-site.xml: |
+    <?xml version="1.0"?>
+    <configuration>
+      <property><name>fs.defaultFS</name><value>hdfs://namenode-0.namenode.aero.svc.cluster.local:8020</value></property>
+      <property><name>hadoop.http.staticuser.user</name><value>hadoop</value></property>
+    </configuration>
+  # For the client: the image logs to standard output, which would mix warnings into files read there
+  log4j.properties: |
+    log4j.rootLogger=WARN, stderr
+    log4j.appender.stderr=org.apache.log4j.ConsoleAppender
+    log4j.appender.stderr.Target=System.err
+    log4j.appender.stderr.layout=org.apache.log4j.PatternLayout
+    log4j.appender.stderr.layout.ConversionPattern=%d{HH:mm:ss} %-5p %c{1} - %m%n
+  hdfs-site.xml: |
+    <?xml version="1.0"?>
+    <configuration>
+      <property><name>dfs.replication</name><value>2</value></property>
+      <property><name>dfs.namenode.name.dir</name><value>file:///hdfs/name</value></property>
+      <property><name>dfs.datanode.data.dir</name><value>file:///hdfs/data</value></property>
+      <property><name>dfs.namenode.rpc-bind-host</name><value>0.0.0.0</value></property>
+      <property><name>dfs.namenode.http-bind-host</name><value>0.0.0.0</value></property>
+      <!-- Pods have no reverse DNS names -->
+      <property><name>dfs.namenode.datanode.registration.ip-hostname-check</name><value>false</value></property>
+      <!-- Shortened so a demonstration does not take ten minutes: a DataNode is declared dead
+           after 2 x 10 s + 10 x 3 s = 50 s, and lost copies are then made again quickly -->
+      <property><name>dfs.heartbeat.interval</name><value>3</value></property>
+      <property><name>dfs.namenode.heartbeat.recheck-interval</name><value>10000</value></property>
+      <property><name>dfs.namenode.replication.work.multiplier.per.iteration</name><value>16</value></property>
+      <property><name>dfs.namenode.replication.max-streams</name><value>8</value></property>
+      <property><name>dfs.namenode.replication.max-streams-hard-limit</name><value>16</value></property>
+      <property><name>dfs.namenode.safemode.extension</name><value>3000</value></property>
+    </configuration>
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: namenode
+  namespace: aero
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: namenode}
+  ports:
+    - {name: rpc, port: 8020}
+    - {name: web, port: 9870}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: namenode
+  namespace: aero
+spec:
+  serviceName: namenode
+  replicas: 1
+  selector:
+    matchLabels: {app: namenode}
+  template:
+    metadata:
+      labels: {app: namenode}
+    spec:
+      enableServiceLinks: false
+      # The metadata lives on this node's disk, so the NameNode stays here
+      nodeSelector: {kubernetes.io/hostname: aero-control-plane}
+      tolerations:
+        - {key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule}
+      initContainers:
+        - name: own-directory
+          image: apache/hadoop:3.3.6
+          imagePullPolicy: Never
+          command: ["chown", "-R", "1000:100", "/hdfs/name"]
+          securityContext: {runAsUser: 0}
+          volumeMounts:
+            - {name: name, mountPath: /hdfs/name}
+      containers:
+        - name: namenode
+          image: apache/hadoop:3.3.6
+          imagePullPolicy: Never
+          command: ["bash", "-c"]
+          args:
+            - |
+              [ -d /hdfs/name/current ] || hdfs namenode -format -nonInteractive
+              exec hdfs namenode
+          env:
+            - {name: HDFS_NAMENODE_OPTS, value: "-Xms256m -Xmx384m"}
+          ports:
+            - containerPort: 8020
+            - containerPort: 9870
+          readinessProbe:
+            tcpSocket: {port: 8020}
+            periodSeconds: 5
+          resources:
+            limits: {memory: 768Mi}
+          volumeMounts:
+            - {name: name, mountPath: /hdfs/name}
+            - {name: conf, mountPath: /opt/hadoop/etc/hadoop/core-site.xml, subPath: core-site.xml}
+            - {name: conf, mountPath: /opt/hadoop/etc/hadoop/hdfs-site.xml, subPath: hdfs-site.xml}
+      volumes:
+        - name: name
+          hostPath: {path: /var/aero/hdfs/name, type: DirectoryOrCreate}
+        - name: conf
+          configMap: {name: hadoop-conf}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: datanode
+  namespace: aero
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: datanode}
+  ports:
+    - {name: data, port: 9866}
+    - {name: web, port: 9864}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: datanode
+  namespace: aero
+spec:
+  serviceName: datanode
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: datanode}
+  template:
+    metadata:
+      labels: {app: datanode}
+    spec:
+      enableServiceLinks: false
+      tolerations:
+        - {key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule}
+      affinity:
+        podAntiAffinity: # two DataNodes on one node would put both copies of a block there
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {app: datanode}
+              topologyKey: kubernetes.io/hostname
+      initContainers:
+        - name: own-directory
+          image: apache/hadoop:3.3.6
+          imagePullPolicy: Never
+          command: ["chown", "-R", "1000:100", "/hdfs/data"]
+          securityContext: {runAsUser: 0}
+          volumeMounts:
+            - {name: data, mountPath: /hdfs/data}
+      containers:
+        - name: datanode
+          image: apache/hadoop:3.3.6
+          imagePullPolicy: Never
+          # WebHDFS sends readers to this name, so it must resolve inside the cluster
+          command: ["bash", "-c", "exec hdfs datanode -D dfs.datanode.hostname=$POD_NAME.datanode.aero.svc.cluster.local"]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+            - {name: HDFS_DATANODE_OPTS, value: "-Xms128m -Xmx256m"}
+          ports:
+            - containerPort: 9866
+            - containerPort: 9864
+          readinessProbe:
+            tcpSocket: {port: 9866}
+            periodSeconds: 5
+          resources:
+            limits: {memory: 640Mi}
+          volumeMounts:
+            - {name: data, mountPath: /hdfs/data}
+            - {name: conf, mountPath: /opt/hadoop/etc/hadoop/core-site.xml, subPath: core-site.xml}
+            - {name: conf, mountPath: /opt/hadoop/etc/hadoop/hdfs-site.xml, subPath: hdfs-site.xml}
+      volumes:
+        - name: data
+          hostPath: {path: /var/aero/hdfs/data, type: DirectoryOrCreate}
+        - name: conf
+          configMap: {name: hadoop-conf}
+---
+# Commands run here: a client's own Java process would push the NameNode over its memory limit
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hdfs-client
+  namespace: aero
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: hdfs-client}
+  template:
+    metadata:
+      labels: {app: hdfs-client}
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 2
+      containers:
+        - name: client
+          image: apache/hadoop:3.3.6
+          imagePullPolicy: Never
+          command: ["sleep", "infinity"]
+          env:
+            - {name: HADOOP_CLIENT_OPTS, value: "-Xmx256m"}
+          resources:
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - {name: conf, mountPath: /opt/hadoop/etc/hadoop/log4j.properties, subPath: log4j.properties}
+            - {name: conf, mountPath: /opt/hadoop/etc/hadoop/core-site.xml, subPath: core-site.xml}
+            - {name: conf, mountPath: /opt/hadoop/etc/hadoop/hdfs-site.xml, subPath: hdfs-site.xml}
+      volumes:
+        - name: conf
+          configMap: {name: hadoop-conf}

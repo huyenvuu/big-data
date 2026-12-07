@@ -7,6 +7,10 @@ Suites:
   prepare        write the inputs of the format and layout comparisons to --work
   optimizations  file format, partition layout, join strategy, caching, adaptive execution
   scaling        the daily batch view over the whole history, with the executors given to Spark
+  small-files    the history as monthly files against the same rows merged into a few large ones
+
+--master and --work may be local folders or hdfs:// paths. Results and plans are written with
+plain file calls, so with HDFS --report must name a local folder.
 
 Usage (see k8s/benchmark.sh):
   bash k8s/submit.sh bench 2 benchmarks/run.py optimizations --master /data/history --work /shared/bench
@@ -27,6 +31,7 @@ from us_bearu_monthly.app import serving_layer
 FORMAT_YEAR = 2023
 LAYOUT_YEARS = (2015, 2024)
 RECENT_YEARS = (2022, 2024)
+MERGED_FILES = 14  # about 128 MB each, one HDFS block
 
 
 def flights(spark, master):
@@ -87,8 +92,9 @@ def compute(*frames):
 
 
 class Bench:
-    def __init__(self, spark, work, runs, warmups, executors):
-        self.spark, self.work, self.runs, self.warmups, self.executors = spark, work, runs, warmups, executors
+    def __init__(self, spark, work, report, runs, warmups, executors):
+        self.spark, self.work, self.report = spark, work, report
+        self.runs, self.warmups, self.executors = runs, warmups, executors
 
     def measure(self, case, variant, action, settings=None, plan=None, keep_cache=False):
         """Time action() under the given Spark settings; plan is a frame whose plan is kept."""
@@ -98,7 +104,7 @@ class Bench:
             self.spark.conf.set(key, value)
         try:
             if plan is not None:
-                folder = os.path.join(self.work, "plans")
+                folder = os.path.join(self.report, "plans")
                 os.makedirs(folder, exist_ok=True)
                 text = plan()._jdf.queryExecution().explainString(
                     self.spark._jvm.org.apache.spark.sql.execution.ExplainMode.fromString("formatted")
@@ -121,7 +127,7 @@ class Bench:
             "case": case, "variant": variant, "executors": self.executors,
             "seconds": seconds, "median_seconds": statistics.median(seconds),
         }
-        with open(os.path.join(self.work, "results.jsonl"), "a", encoding="utf-8") as f:
+        with open(os.path.join(self.report, "results.jsonl"), "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
         print(json.dumps(row), flush=True)
 
@@ -217,24 +223,41 @@ def scaling(bench, master):
     print("rows", rows)
 
 
+def small_files(bench, master):
+    spark, merged = bench.spark, os.path.join(bench.work, "merged")
+    monthly = os.path.join(master, "flights")
+    # coalesce joins files without a shuffle, so the rows are the same; zstd is what the monthly
+    # files use, so only the number of files differs
+    spark.read.parquet(monthly).coalesce(MERGED_FILES).write.mode("overwrite").option("compression", "zstd").parquet(merged)
+    for label, name, folder in (("before", "monthly files", monthly), ("after", "merged files", merged)):
+        files = len(spark.read.parquet(folder).inputFiles())
+        bench.measure("6 small files", f"diagnosis: listing {files} {name}",
+                      lambda folder=folder: spark.read.parquet(folder))
+        bench.measure("6 small files", f"{label}: {files} {name}",
+                      lambda folder=folder: compute(by_airline(spark.read.parquet(folder))))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Batch layer benchmarks")
-    parser.add_argument("suite", choices=["prepare", "optimizations", "scaling"])
+    parser.add_argument("suite", choices=["prepare", "optimizations", "scaling", "small-files"])
     parser.add_argument("--master", required=True)
     parser.add_argument("--work", required=True)
+    parser.add_argument("--report", help="Local folder for results and plans (default: --work)")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--warmups", type=int, default=2)
     args = parser.parse_args()
 
     spark = SparkSession.builder.appName(f"aero-bench-{args.suite}").getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
-    os.makedirs(args.work, exist_ok=True)
+    report = args.report or args.work
+    os.makedirs(report, exist_ok=True)
     if args.suite == "prepare":
         prepare(spark, args.master, args.work)
     else:
         executors = spark.sparkContext._jsc.sc().getExecutorMemoryStatus().size() - 1
-        bench = Bench(spark, args.work, args.runs, args.warmups, executors)
-        (optimizations if args.suite == "optimizations" else scaling)(bench, args.master)
+        bench = Bench(spark, args.work, report, args.runs, args.warmups, executors)
+        suites = {"optimizations": optimizations, "scaling": scaling, "small-files": small_files}
+        suites[args.suite](bench, args.master)
     spark.stop()
 
 

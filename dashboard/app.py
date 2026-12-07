@@ -6,12 +6,14 @@ Folders are given by environment variables:
   AERO_ANOMALY    output of ml.anomaly_days
   AERO_MODEL      output of ml.delay_prediction
   AERO_STREAM     output of streaming.window_stats
+  AERO_CASSANDRA  host:port of the Cassandra that streaming.window_stats --cassandra writes to (optional)
 
 Run: streamlit run dashboard/app.py
 """
 
 import json
 import os
+import socket
 import time
 
 import altair as alt
@@ -23,6 +25,7 @@ ANALYTICS = os.environ.get("AERO_ANALYTICS", "analytics/output")
 ANOMALY = os.environ.get("AERO_ANOMALY", "ml/output/anomaly")
 MODEL = os.environ.get("AERO_MODEL", "ml/output/delay_model")
 STREAM = os.environ.get("AERO_STREAM", "output/stream")
+CASSANDRA = os.environ.get("AERO_CASSANDRA")
 
 # Colour-vision-safe categorical order; a series keeps its colour everywhere
 BLUE, ORANGE, AQUA, YELLOW, MAGENTA = "#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac"
@@ -233,7 +236,7 @@ def run_status(progress):
     if not events:
         return False
     started = {e["stage"]: e["time"] for e in events}
-    current = [e["stage"] for e in events if e["stage"] != "executor_deleted"][-1]
+    current = [e["stage"] for e in events if e["stage"] in (*STEPS, "done", "failed")][-1]
     now = int(time.time())
     names = list(STEPS)
     for i, (column, key) in enumerate(zip(st.columns(len(names)), names)):
@@ -279,12 +282,54 @@ def run_status(progress):
             )
         else:
             st.success(f"Run finished in {took} s.")
+    if "broker_killed" in started:
+        st.warning(
+            f"A Kafka broker was killed on purpose {started['broker_killed'] - events[0]['time']} s "
+            "into the run. The other two keep copies of its partitions and take over."
+        )
     if "executor_deleted" in started:
         st.warning(
             f"An executor was deleted on purpose {started['executor_deleted'] - events[0]['time']} s "
             "into the run. Spark replaces it and the job goes on."
         )
     return True
+
+
+@st.cache_resource
+def cassandra_session(address):
+    from cassandra.cluster import EXEC_PROFILE_DEFAULT, Cluster, ExecutionProfile
+    from cassandra.policies import WhiteListRoundRobinPolicy
+
+    host, port = address.rsplit(":", 1)
+    # Only the address given here is reachable; the node's own address is inside the cluster
+    only = ExecutionProfile(load_balancing_policy=WhiteListRoundRobinPolicy([socket.gethostbyname(host)]))
+    cluster = Cluster([host], port=int(port), execution_profiles={EXEC_PROFILE_DEFAULT: only}, connect_timeout=5)
+    return cluster.connect("aero")
+
+
+def served_windows(airport):
+    """The latest windows of one airport, read from its partition in the serving store."""
+    st.subheader("Serving store")
+    try:
+        session = cassandra_session(CASSANDRA)
+        started = time.monotonic()
+        rows = list(session.execute(
+            "SELECT window_start, flights, cancelled, delayed15, delay15_rate, cancel_rate "
+            "FROM airport_windows WHERE origin = %s LIMIT 12", (airport,),
+        ))
+        took = 1000 * (time.monotonic() - started)
+    except Exception as e:  # the rest of the tab does not depend on Cassandra
+        st.caption(f"Cassandra at {CASSANDRA} did not answer: {type(e).__name__}")
+        return
+    st.caption(
+        f"The latest {len(rows)} windows of {airport}, newest first, read from one partition of "
+        f"Cassandra in {took:.0f} ms"
+    )
+    if rows:
+        frame = pd.DataFrame(rows)
+        for column in ("delay15_rate", "cancel_rate"):
+            frame[column] = (100 * frame[column]).round(1)
+        st.dataframe(frame, hide_index=True, use_container_width=True)
 
 
 @st.fragment(run_every="3s")
@@ -327,6 +372,9 @@ def stream_tab():
             .properties(height=220),
             use_container_width=True,
         )
+
+    if CASSANDRA:
+        served_windows(airport)
 
     found = stream_frame("alerts")
     st.subheader("Alerts: airport hours far above the airport's usual level")

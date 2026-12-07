@@ -199,3 +199,8 @@ FROM `<project>.aero_dataset.flights_raw`
 GROUP BY Year, Month
 ORDER BY Year, Month
 ```
+
+On the cluster the job can also write each window to Cassandra (`--cassandra`), the serving store of
+the speed layer: one table per question, partitioned by airport or airline, so the dashboard reads
+one partition instead of scanning files. A window keeps its primary key, so writing it again replaces
+it. See [docs/cluster/README.md](cluster/README.md#cassandra).

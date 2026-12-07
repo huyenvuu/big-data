@@ -1,0 +1,50 @@
+== Checksum of the original files on a worker's disk
+72f1d9aae31ee2ccfbd5a5a007629712
+== One monthly file: its block, and the nodes that hold the two copies
+/history/flights/2024_07.parquet 7048585 bytes, replicated: replication=2, 1 block(s):  OK
+0. BP-300214479-10.244.0.6-1796369217028:blk_1073742077_1253 len=7048585 Live_repl=2  [DatanodeInfoWithStorage[10.244.1.13:9866,DS-4311350b-4014-4517-9fe3-f6fab49ec10a,DISK], DatanodeInfoWithStorage[10.244.0.7:9866,DS-1e44796f-5ca3-4123-922d-a6534b2d4b67,DISK]]
+The filesystem under path '/history/flights/2024_07.parquet' is HEALTHY
+== Before
+Live datanodes (3):
+ Total blocks (validated):	936 (avg. block size 1932551 B)
+ Under-replicated blocks:	0 (0.0 %)
+ Average block replication:	2.0
+ Missing replicas:		0 (0.0 %)
+The filesystem under path '/history' is HEALTHY
+Read all of /history/flights in 8 s, md5 72f1d9aae31ee2ccfbd5a5a007629712
+Same as the original files
+== Removing datanode-2
+== Reading right away, before the NameNode has noticed
+07:39:55 WARN  BlockReaderFactory - I/O error constructing remote block reader.
+07:39:55 WARN  DFSClient - Failed to connect to /10.244.0.7:9866 for file /history/flights/1988_02.parquet for block BP-300214479-10.244.0.6-1796369217028:blk_1073741985_1161, add to deadNodes and continue. 
+Read all of /history/flights in 69 s, md5 72f1d9aae31ee2ccfbd5a5a007629712
+Same as the original files
+== Waiting for the NameNode to declare it dead
+after 5 s
+Live datanodes (2):
+Dead datanodes (1):
+ Total blocks (validated):	936 (avg. block size 1932551 B)
+ Under-replicated blocks:	552 (58.974358 %)
+ Average block replication:	1.4102564
+ Missing replicas:		552 (29.487179 %)
+The filesystem under path '/history' is HEALTHY
+== Waiting for the lost copies to be made again
+after 187 s
+Live datanodes (2):
+Dead datanodes (1):
+ Total blocks (validated):	936 (avg. block size 1932551 B)
+ Under-replicated blocks:	0 (0.0 %)
+ Average block replication:	2.0
+ Missing replicas:		0 (0.0 %)
+The filesystem under path '/history' is HEALTHY
+Read all of /history/flights in 10 s, md5 72f1d9aae31ee2ccfbd5a5a007629712
+Same as the original files
+== Bringing datanode-2 back
+Waiting for 1 pods to be ready...
+partitioned roll out complete: 3 new pods have been updated...
+Live datanodes (3):
+ Total blocks (validated):	936 (avg. block size 1932551 B)
+ Under-replicated blocks:	0 (0.0 %)
+ Average block replication:	2.0
+ Missing replicas:		0 (0.0 %)
+The filesystem under path '/history' is HEALTHY

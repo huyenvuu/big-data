@@ -46,6 +46,7 @@ started=$(date +%s)
   --conf spark.sql.session.timeZone=UTC \
   --conf spark.eventLog.enabled=true \
   --conf spark.eventLog.dir=file:///shared/spark-events \
+  --conf spark.hadoop.dfs.replication=2 \
   $(volume data /data true) $(volume shared /shared false) \
   ${SPARK_CONF:-} \
   "local:///opt/aero/$app" "$@" >/dev/null 2>&1 || true

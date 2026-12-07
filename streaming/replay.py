@@ -21,9 +21,12 @@ import logging
 import os
 import random
 import time
+from urllib.parse import urlsplit
 
+import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+import requests
 
 from batch.ingest_history import month_range, parquet_path
 
@@ -34,6 +37,7 @@ TOPIC = "aviation.replay"
 # so the last windows are closed and written out
 MARKER = "ZZZ"
 MARKER_HOURS = 48
+WEBHDFS_PORT = 9870  # the NameNode's HTTP port
 COLUMNS = [
     "FlightDate", "Reporting_Airline", "Flight_Number_Reporting_Airline", "Origin", "Dest",
     "CRSDepTime", "DepDelay", "CRSArrTime", "ArrDelay", "Cancelled", "Diverted",
@@ -87,11 +91,25 @@ def to_event(row):
     return actual or scheduled, message
 
 
+def month_source(path):
+    """What pyarrow reads for a month: the file itself, or for hdfs:// its bytes over WebHDFS.
+
+    pyarrow would need the native Hadoop library to open HDFS, which the Spark image lacks.
+    """
+    if not path.startswith("hdfs://"):
+        return path
+    url = urlsplit(path)
+    address = f"http://{url.hostname}:{WEBHDFS_PORT}/webhdfs/v1{url.path}"
+    response = requests.get(address, params={"op": "OPEN"}, timeout=120)  # redirects to a DataNode
+    response.raise_for_status()
+    return pa.BufferReader(response.content)
+
+
 def read_events(master, start, end):
     """Events of every flight scheduled from start to end (dates, inclusive), in event time order."""
     events = []
     for year, month in month_range((start.year, start.month), (end.year, end.month)):
-        table = pq.read_table(parquet_path(master, year, month), columns=COLUMNS)
+        table = pq.read_table(month_source(parquet_path(master, year, month)), columns=COLUMNS)
         day = table["FlightDate"]
         table = table.filter(pc.and_(pc.greater_equal(day, start), pc.less_equal(day, end)))
         events += [to_event(row) for row in table.to_pylist() if row["CRSDepTime"] is not None]
@@ -144,10 +162,14 @@ def progress_file(path, flights, messages):
 
 
 def send(producer, topic, messages, rate=0, report=None):
-    """Send the messages, at most `rate` per second (0: as fast as possible)."""
+    """Send the messages, at most `rate` per second (0: as fast as possible).
+
+    Raises if Kafka did not accept one of them, so a run never ends quietly with a gap.
+    """
     started = time.monotonic()
+    refused = []
     for sent, message in enumerate(messages, 1):
-        producer.send(topic, key=message["departure"]["iata"], value=message)
+        producer.send(topic, key=message["departure"]["iata"], value=message).add_errback(refused.append)
         if rate:
             ahead = sent / rate - (time.monotonic() - started)
             if ahead > 0.05:
@@ -157,6 +179,8 @@ def send(producer, topic, messages, rate=0, report=None):
         if sent % 20000 == 0:
             logger.info("%d messages sent", sent)
     producer.flush()
+    if refused:
+        raise RuntimeError(f"Kafka did not accept {len(refused)} messages, the first: {refused[0]}")
     if report:
         report(len(messages))
     return time.monotonic() - started
@@ -193,6 +217,9 @@ def main():
         key_serializer=lambda k: k.encode("utf-8"),
         value_serializer=lambda v: json.dumps(v).encode("utf-8"),
         linger_ms=20,
+        # Wait for every in-sync copy, and let a retry after a broker failure not add a second one
+        acks="all",
+        enable_idempotence=True,
     )
     logger.info("Replaying %d flights as %d messages to %s", len(events), len(messages), args.topic)
     report = progress_file(args.progress, len(events), len(messages)) if args.progress else None

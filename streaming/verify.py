@@ -56,25 +56,37 @@ def main():
     parser.add_argument("--start", required=True, type=dt.date.fromisoformat)
     parser.add_argument("--end", type=dt.date.fromisoformat)
     parser.add_argument("--output", required=True, help="--output of streaming.window_stats")
+    parser.add_argument("--cassandra", help="Cassandra host to check as well")
     args = parser.parse_args()
 
-    spark = (
+    builder = (
         SparkSession.builder.appName("aero-verify-stream")
         .config("spark.sql.session.timeZone", "UTC")
         .config("spark.sql.shuffle.partitions", "24")
-        .getOrCreate()
     )
+    if args.cassandra:
+        builder = builder.config("spark.cassandra.connection.host", args.cassandra)
+    spark = builder.getOrCreate()
     spark.sparkContext.setLogLevel("ERROR")
     messages = [m for _, m in read_events(args.master, args.start, args.end or args.start)]
     actual = spark.read.parquet(os.path.join(args.output, "airport_windows"))
-    result = compare(expected_windows(spark, messages), actual)
+    airports = expected_windows(spark, messages)
+    result = compare(airports, actual)
     result["missing_flights"] = result["batch_flights"] - result["stream_flights"]
     # Sliding windows hold each flight three times, so these totals are larger
+    airlines = expected_windows(spark, messages, window_stats.airline_windows)
     result["airline_windows"] = compare(
-        expected_windows(spark, messages, window_stats.airline_windows),
-        spark.read.parquet(os.path.join(args.output, "airline_windows")),
-        group="airline",
+        airlines, spark.read.parquet(os.path.join(args.output, "airline_windows")), group="airline"
     )
+    if args.cassandra:
+        def stored(table):
+            options = {"keyspace": window_stats.KEYSPACE, "table": table}
+            return spark.read.format("org.apache.spark.sql.cassandra").options(**options).load()
+
+        result["cassandra"] = {
+            "airport_windows": compare(airports, stored("airport_windows")),
+            "airline_windows": compare(airlines, stored("airline_windows"), group="airline"),
+        }
 
     dropped = 0
     with open(os.path.join(args.output, "progress.jsonl"), encoding="utf-8") as f:
