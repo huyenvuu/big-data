@@ -1,16 +1,23 @@
-"""Monthly batch endpoint: BTS -> Cloud Storage -> BigQuery flights_raw -> serving layer."""
+"""Monthly batch endpoint: BTS -> Cloud Storage -> BigQuery flights_raw -> serving layer.
+
+A month is downloaded from the BTS pre-zipped files, the same source as batch/ingest_history.py.
+Their CSV has the columns of flights_raw in the same order, which a CSV load needs because
+BigQuery maps CSV columns by position. The header is checked before loading.
+
+Each month is written to its own partition of flights_raw (the table is partitioned by month)
+with WRITE_TRUNCATE, so loading a month again replaces it instead of adding a second copy.
+"""
 
 import logging
 import os
+import shutil
 import tempfile
 import time
 import zipfile
 from typing import List, Optional
 
 import requests
-from bs4 import BeautifulSoup
 from fastapi import APIRouter, HTTPException
-from google.api_core import exceptions
 from google.cloud import bigquery, storage
 
 from app import config, serving_layer
@@ -23,462 +30,156 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-
-class DataLoader:
-    """Load flight data from GCS to BigQuery"""
-
-    def __init__(
-        self,
-        project_id: str,
-        dataset_id: str = "aero_dataset",
-        table_id: str = "flights_raw",
-        bucket_name: str = "aero_data"
-    ):
-        """
-        Initialize the data loader
-
-        Args:
-            project_id: GCP project ID
-            dataset_id: BigQuery dataset ID
-            table_id: BigQuery table ID
-            bucket_name: GCS bucket name
-        """
-        self.project_id = project_id
-        self.dataset_id = dataset_id
-        self.table_id = table_id
-        self.bucket_name = bucket_name
-
-        # Initialize clients
-        self.bq_client = bigquery.Client(project=project_id)
-        self.storage_client = storage.Client(project=project_id)
-
-        self.table_ref = f"{project_id}.{dataset_id}.{table_id}"
-
-        logger.info(f"Initialized loader for {self.table_ref}")
-        logger.info(f"Source bucket: gs://{bucket_name}")
-
-    def list_csv_files(self, prefix: str = "") -> List[str]:
-        """
-        List all CSV files in the GCS bucket
-
-        Args:
-            prefix: Optional prefix to filter files
-
-        Returns:
-            List of GCS URIs for CSV files
-        """
-        bucket = self.storage_client.bucket(self.bucket_name)
-        blobs = bucket.list_blobs(prefix=prefix)
-
-        csv_files = []
-        for blob in blobs:
-            if blob.name.endswith('.csv') and '/' not in blob.name.replace(prefix, ''):
-                csv_uri = f"gs://{self.bucket_name}/{blob.name}"
-                csv_files.append(csv_uri)
-
-        logger.info(f"Found {len(csv_files)} CSV files in gs://{self.bucket_name}/{prefix}")
-        return sorted(csv_files)
-
-    def get_table_schema(self) -> List[bigquery.SchemaField]:
-        """
-        Get the schema for the flights_raw table
-
-        Returns:
-            List of BigQuery schema fields
-        """
-        try:
-            table = self.bq_client.get_table(self.table_ref)
-            return table.schema
-        except exceptions.NotFound:
-            logger.error(f"Table {self.table_ref} not found. Please run setup_bigquery.py first.")
-            raise
-
-    def load_batch(
-        self,
-        source_uris: List[str],
-        write_disposition: str = "WRITE_APPEND",
-        skip_leading_rows: int = 1
-    ) -> bigquery.LoadJob:
-        """
-        Load a batch of files from GCS to BigQuery
-
-        Args:
-            source_uris: List of GCS URIs
-            write_disposition: How to write data (WRITE_APPEND, WRITE_TRUNCATE)
-            skip_leading_rows: Number of header rows to skip
-
-        Returns:
-            BigQuery LoadJob
-        """
-        # Get existing schema
-        schema = self.get_table_schema()
-
-        # Configure the load job
-        job_config = bigquery.LoadJobConfig(
-            schema=schema,
-            source_format=bigquery.SourceFormat.CSV,
-            skip_leading_rows=skip_leading_rows,
-            write_disposition=write_disposition,
-            allow_quoted_newlines=True,
-            allow_jagged_rows=True,  # Allow rows with missing columns
-            ignore_unknown_values=True,  # Ignore extra columns
-            max_bad_records=1000,  # Allow some bad records
-        )
-
-        logger.info(f"Starting load job for {len(source_uris)} files...")
-        logger.info(f"Write disposition: {write_disposition}")
-
-        # Start the load job
-        load_job = self.bq_client.load_table_from_uri(
-            source_uris,
-            self.table_ref,
-            job_config=job_config
-        )
-
-        return load_job
-
-    def wait_for_job(self, job: bigquery.LoadJob) -> dict:
-        """
-        Wait for a BigQuery job to complete and return statistics
-
-        Args:
-            job: BigQuery LoadJob
-
-        Returns:
-            Dictionary with job statistics
-        """
-        logger.info(f"Waiting for job {job.job_id} to complete...")
-
-        try:
-            job.result()  # Wait for job to complete
-
-            stats = {
-                "job_id": job.job_id,
-                "state": job.state,
-                "input_files": job.input_files,
-                "input_file_bytes": job.input_file_bytes,
-                "output_rows": job.output_rows,
-                "errors": job.errors,
-            }
-
-            if job.errors:
-                logger.warning(f"Job completed with errors: {job.errors}")
-            else:
-                logger.info(f"✅ Job {job.job_id} completed successfully")
-                logger.info(f"   Input files: {stats['input_files']}")
-                logger.info(f"   Input bytes: {stats['input_file_bytes']:,}")
-                logger.info(f"   Output rows: {stats['output_rows']:,}")
-
-            return stats
-
-        except Exception as e:
-            logger.error(f"❌ Job {job.job_id} failed: {e}")
-            if hasattr(job, 'errors') and job.errors:
-                logger.error(f"Job errors: {job.errors}")
-            raise
-
-    def load_year_range(
-        self,
-        start_year: int,
-        end_year: int,
-        start_month: int = 1,
-        end_month: int = 12,
-        batch_size: int = 50
-    ) -> dict:
-        """
-        Load data for a specific year range
-
-        Args:
-            start_year: Starting year (inclusive)
-            end_year: Ending year (inclusive)
-            batch_size: Number of files per batch
-
-        Returns:
-            Dictionary with load statistics
-        """
-        logger.info(f"Loading data from {start_year} to {end_year}")
-
-        # List all files
-        all_files = self.list_csv_files()
-
-        # Filter files by year range
-        year_files = []
-        for file_uri in all_files:
-            filename = os.path.basename(file_uri)
-            try:
-                # Extract year and month from filename (e.g., "1987_10.csv" -> 1987, 10)
-                file_year, file_month = map(int, filename.replace('.csv', '').split('_'))
-
-                if start_year <= file_year <= end_year and start_month <= file_month <= end_month:
-                    year_files.append(file_uri)
-            except (ValueError, IndexError):
-                continue
-
-        logger.info(f"Found {len(year_files)} files for years {start_year}-{end_year}")
-
-        if not year_files:
-            return {"status": "no_files", "total_files": 0}
-
-        # Load the filtered files
-        total_stats = {
-            "year_range": f"{start_year}-{end_year}",
-            "total_files": len(year_files),
-            "total_rows": 0,
-            "total_bytes": 0,
-            "successful_batches": 0,
-            "failed_batches": 0,
-            "jobs": []
-        }
-
-        # Process in batches
-        for i in range(0, len(year_files), batch_size):
-            batch = year_files[i:i + batch_size]
-            batch_num = (i // batch_size) + 1
-            total_batches = (len(year_files) + batch_size - 1) // batch_size
-
-            logger.info(f"\n--- Batch {batch_num}/{total_batches} ---")
-
-            try:
-                job = self.load_batch(batch, write_disposition="WRITE_APPEND")
-                stats = self.wait_for_job(job)
-
-                total_stats["total_rows"] += stats.get("output_rows", 0)
-                total_stats["total_bytes"] += stats.get("input_file_bytes", 0)
-                total_stats["successful_batches"] += 1
-                total_stats["jobs"].append(stats)
-
-            except Exception as e:
-                logger.error(f"Failed to load batch: {e}")
-                total_stats["failed_batches"] += 1
-                continue
-
-            if i + batch_size < len(year_files):
-                time.sleep(2)
-
-        return total_stats
-
-    def get_table_stats(self) -> dict:
-        """
-        Get current table statistics
-
-        Returns:
-            Dictionary with table information
-        """
-        try:
-            table = self.bq_client.get_table(self.table_ref)
-
-            return {
-                "table_id": table.table_id,
-                "num_rows": table.num_rows,
-                "num_bytes": table.num_bytes,
-                "created": table.created,
-                "modified": table.modified,
-            }
-        except exceptions.NotFound:
-            return {"error": "Table not found"}
-        except Exception as e:
-            return {"error": str(e)}
-
-    def print_summary(self, stats: dict) -> None:
-        """
-        Print a summary of the load operation
-
-        Args:
-            stats: Statistics dictionary
-        """
-        logger.info("\n" + "="*60)
-        logger.info("LOAD OPERATION SUMMARY")
-        logger.info("="*60)
-
-        if "year_range" in stats:
-            logger.info(f"Year Range: {stats['year_range']}")
-
-        logger.info(f"Total Files: {stats.get('total_files', 0)}")
-        logger.info(f"Successful Batches: {stats.get('successful_batches', 0)}")
-        logger.info(f"Failed Batches: {stats.get('failed_batches', 0)}")
-        logger.info(f"Total Rows Loaded: {stats.get('total_rows', 0):,}")
-        logger.info(f"Total Bytes Processed: {stats.get('total_bytes', 0):,} ({stats.get('total_bytes', 0) / (1024**3):.2f} GB)")
-
-        # Get current table stats
-        table_stats = self.get_table_stats()
-        if "error" not in table_stats:
-            logger.info("\nCurrent Table Statistics:")
-            logger.info(f"  Total Rows: {table_stats.get('num_rows', 0):,}")
-            logger.info(f"  Table Size: {table_stats.get('num_bytes', 0) / (1024**3):.2f} GB")
-
-        logger.info("="*60 + "\n")
-
-
-def collect_data_to_gcs(year, month, bucket_name: str):
-    url = "https://www.transtats.bts.gov/DL_SelectFields.aspx?gnoyr_VQ=FGJ&QO_fu146_anzr=b0-gvzr"
-
-    fields_to_select = [
-        "FL_DATE",
-        "YEAR",
-        "QUARTER",
-        "MONTH",
-        "DAY_OF_MONTH",
-        "DAY_OF_WEEK",
-        "OP_CARRIER",
-        "TAIL_NUM",
-        "OP_CARRIER_FL_NUM",
-        "ORIGIN_AIRPORT_ID",
-        "DEST_AIRPORT_ID",
-        "CRS_DEP_TIME",
-        "DEP_TIME",
-        "DEP_DELAY",
-        "CRS_ARR_TIME",
-        "ARR_TIME",
-        "ARR_DELAY",
-        "CANCELLED",
-        "DIVERTED",
-        "DISTANCE",
-        "ORIGIN",
-        "ORIGIN_CITY_NAME",
-        "ORIGIN_STATE_ABR",
-        "ORIGIN_STATE_FIPS",
-        "ORIGIN_STATE_NM",
-        "DEST",
-        "DEST_CITY_NAME",
-        "DEST_STATE_ABR",
-        "DEST_STATE_FIPS",
-        "DEST_STATE_NM",
-        "OP_UNIQUE_CARRIER",
-        "OP_CARRIER_AIRLINE_ID",
-        "CARRIER_DELAY",
-        "WEATHER_DELAY",
-        "NAS_DELAY",
-        "SECURITY_DELAY",
-        "LATE_AIRCRAFT_DELAY",
-        "CANCELLATION_CODE",
-    ]
-
-    try:
-        # Start a session to persist cookies
-        session = requests.Session()
-        response = session.get(url)
-        response.raise_for_status()
-        soup = BeautifulSoup(response.content, "html.parser")
-
-        # Prepare form data
-        form_data = {}
-        for hidden_field in soup.find_all("input", {"type": "hidden"}):
-            form_data[hidden_field.get("name")] = hidden_field.get("value", "")
-
-        for field in fields_to_select:
-            form_data[field] = "on"
-        form_data["cboYear"] = str(year)
-        form_data["cboPeriod"] = str(month)
-        form_data["chkDownloadZip"] = "on"
-        form_data["btnDownload"] = "Download"
-
-        download_url = "https://www.transtats.bts.gov/DL_SelectFields.aspx"
-        max_attempts = 3
-        download_response = None
-        for attempt in range(1, max_attempts + 1):
-            try:
-                download_response = session.post(
-                    download_url, data=form_data, stream=True
-                )
-                if download_response.status_code == 200:
-                    break
-                else:
-                    print(
-                        f"Attempt {attempt} failed with status {download_response.status_code}. Retrying..."
-                    )
-                    time.sleep(2**attempt)
-            except requests.exceptions.RequestException as e:
-                print(f"Attempt {attempt} raised an exception: {e}. Retrying...")
-                time.sleep(2**attempt)
-
-        if download_response is None:
-            raise Exception("Failed to download after multiple attempts")
-
-        download_response.raise_for_status()
-
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            zip_path = os.path.join(tmp_dir, f"{year}_{month}.zip")
-            with open(zip_path, "wb") as f:
-                for chunk in download_response.iter_content(chunk_size=1024):
-                    if chunk:
-                        f.write(chunk)
-            print(f"📦 Downloaded ZIP to {zip_path}")
-
-            # Extract ZIP contents
-            with zipfile.ZipFile(zip_path, "r") as zip_ref:
-                zip_ref.extractall(tmp_dir)
-
-            # Find the CSV file
-            csv_files = [f for f in os.listdir(tmp_dir) if f.endswith(".csv")]
-            if not csv_files:
-                print("⚠️ No CSV found in downloaded archive.")
-                return
-
-            # Rename the first CSV file to a clean name
-            original_csv_path = os.path.join(tmp_dir, csv_files[0])
-            renamed_csv_path = os.path.join(tmp_dir, f"{year}_{month:02d}.csv")
-            os.rename(original_csv_path, renamed_csv_path)
-            print(f"✅ Renamed {csv_files[0]} → {year}_{month:02d}.csv")
-
-            # Handle bucket creation/retrieval
-            storage_client = storage.Client(project=config.project_id())
-            bucket = storage_client.lookup_bucket(bucket_name)
-            if bucket is None:
-                print(f"⚠️ Bucket {bucket_name} does not exist. Creating...")
-                bucket = storage_client.create_bucket(
-                    bucket_name, location="asia-east2"
-                )
-                print(f"✅ Created bucket {bucket_name} in {bucket.location}")
-            else:
-                print(f"🌐 Using existing bucket: {bucket.name}")
-
-            print(f"📁 Bucket location: {bucket.location}")
-
-            # Fixed: blob_path should not include bucket name
-            blob_path = f"{year}_{month:02d}.csv"
-            blob = bucket.blob(blob_path)
-            blob.upload_from_filename(renamed_csv_path)
-
-            print(f"☁️ Uploaded to: gs://{bucket_name}/{blob_path}")
-            return f"gs://{bucket_name}/{blob_path}"
-
-    except requests.exceptions.RequestException as e:
-        print(f"❌ Error downloading data: {e}")
-        raise
-    except zipfile.BadZipFile as e:
-        print(f"❌ Error extracting ZIP: {e}")
-        raise
-    except Exception as e:
-        print(f"❌ Unexpected error: {e}")
-        raise
-
-
 BTS_PREZIP_URL = (
     "https://transtats.bts.gov/PREZIP/"
     "On_Time_Reporting_Carrier_On_Time_Performance_1987_present_{year}_{month}.zip"
 )
+HEADERS = {"User-Agent": "aero-monthly-api/1.0"}
 # One call catches up a few months at most, to stay within the request timeout
 MAX_MONTHS_PER_RUN = 3
+BUCKET_LOCATION = "asia-east2"
+
+
+class Loader:
+    """The BigQuery table and Cloud Storage bucket of the monthly load."""
+
+    def __init__(self, project_id: str, dataset_id: str = "aero_dataset", table_id: str = "flights_raw",
+                 bucket_name: str = "aero_data"):
+        self.project_id = project_id
+        self.dataset_id = dataset_id
+        self.bucket_name = bucket_name
+        self.table_ref = f"{project_id}.{dataset_id}.{table_id}"
+        self.bq_client = bigquery.Client(project=project_id)
+        self.storage_client = storage.Client(project=project_id)
+
+
+def make_loader(bucket_name: Optional[str] = None) -> Loader:
+    return Loader(project_id=config.project_id(), bucket_name=bucket_name or config.bucket_name())
+
+
+def partition(table_ref: str, year: int, month: int) -> str:
+    """The partition of one month in a table partitioned by month."""
+    return f"{table_ref}${year}{month:02d}"
+
+
+def monthly_table(loader: Loader) -> bigquery.Table:
+    """flights_raw, which must be partitioned by month on FlightDate to load a month into its partition."""
+    table = loader.bq_client.get_table(loader.table_ref)
+    partitioning = table.time_partitioning
+    if not (partitioning and partitioning.type_ == bigquery.TimePartitioningType.MONTH
+            and partitioning.field == "FlightDate"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"{loader.table_ref} must be partitioned by month on FlightDate. "
+                   "Create it again with setup/setup_bigquery.py.",
+        )
+    return table
 
 
 def is_published(year: int, month: int) -> bool:
-    response = requests.head(BTS_PREZIP_URL.format(year=year, month=month), timeout=60)
+    response = requests.head(BTS_PREZIP_URL.format(year=year, month=month), headers=HEADERS, timeout=60)
     if response.status_code == 404:
         return False
     response.raise_for_status()
     return True
 
 
-def make_loader(bucket_name: Optional[str] = None) -> DataLoader:
-    return DataLoader(
-        project_id=config.project_id(),
-        dataset_id="aero_dataset",
-        table_id="flights_raw",
-        bucket_name=bucket_name or config.bucket_name(),
+def _download(url: str, destination: str, attempts: int = 4) -> bool:
+    """Download to a file. Returns False when the server says the file does not exist."""
+    for attempt in range(1, attempts + 1):
+        try:
+            with requests.get(url, headers=HEADERS, stream=True, timeout=120) as response:
+                if response.status_code == 404:
+                    return False
+                response.raise_for_status()
+                with open(destination, "wb") as f:
+                    for chunk in response.iter_content(chunk_size=1 << 20):
+                        f.write(chunk)
+            return True
+        except requests.RequestException as e:
+            if attempt == attempts:
+                raise
+            logger.warning("Retry %d for %s: %s", attempt, url, e)
+            time.sleep(5 * attempt)
+
+
+def download_month(year: int, month: int, folder: str) -> Optional[str]:
+    """Fetch one month from BTS and return the path of its CSV, or None if BTS has no file for it."""
+    archive = os.path.join(folder, f"{year}_{month:02d}.zip")
+    if not _download(BTS_PREZIP_URL.format(year=year, month=month), archive):
+        return None
+    path = os.path.join(folder, f"{year}_{month:02d}.csv")
+    with zipfile.ZipFile(archive) as z:
+        member = next((n for n in z.namelist() if n.lower().endswith(".csv")), None)
+        if member is None:
+            raise HTTPException(status_code=502, detail=f"No CSV in the BTS archive for {year}-{month:02d}")
+        with z.open(member) as source, open(path, "wb") as target:
+            shutil.copyfileobj(source, target, 1 << 20)
+    os.remove(archive)
+    return path
+
+
+def csv_columns(path: str) -> List[str]:
+    """Column names in the header of a BTS CSV. The trailing comma of each line adds an unnamed column."""
+    with open(path, encoding="latin-1") as f:
+        names = [name.strip().strip('"') for name in f.readline().strip().split(",")]
+    while names and not names[-1]:
+        names.pop()
+    return names
+
+
+def check_columns(path: str, schema: List[bigquery.SchemaField]) -> None:
+    """A CSV load maps columns by position, so the file must have the table's columns in its order."""
+    expected = [field.name for field in schema]
+    found = csv_columns(path)
+    if found != expected:
+        first = next((i for i, pair in enumerate(zip(found, expected)) if pair[0] != pair[1]),
+                     min(len(found), len(expected)))
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                f"The BTS file does not have the columns of flights_raw: {len(found)} columns against "
+                f"{len(expected)}, first difference at column {first + 1} "
+                f"({found[first] if first < len(found) else 'none'} instead of "
+                f"{expected[first] if first < len(expected) else 'none'})"
+            ),
+        )
+
+
+def upload_month(loader: Loader, path: str, year: int, month: int) -> str:
+    bucket = loader.storage_client.lookup_bucket(loader.bucket_name)
+    if bucket is None:
+        logger.info("Creating bucket %s", loader.bucket_name)
+        bucket = loader.storage_client.create_bucket(loader.bucket_name, location=BUCKET_LOCATION)
+    blob_path = f"{year}_{month:02d}.csv"
+    bucket.blob(blob_path).upload_from_filename(path)
+    uri = f"gs://{loader.bucket_name}/{blob_path}"
+    logger.info("Uploaded %s", uri)
+    return uri
+
+
+def load_partition(loader: Loader, table: bigquery.Table, uri: str, year: int, month: int) -> int:
+    """Replace the month's partition with the CSV. Returns the number of rows loaded."""
+    job_config = bigquery.LoadJobConfig(
+        schema=table.schema,
+        source_format=bigquery.SourceFormat.CSV,
+        skip_leading_rows=1,
+        # Replaces only this month; a row of another month fails the job
+        write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+        allow_quoted_newlines=True,
+        ignore_unknown_values=True,  # the empty column after the trailing comma
+        max_bad_records=1000,
     )
+    destination = partition(loader.table_ref, year, month)
+    job = loader.bq_client.load_table_from_uri(uri, destination, job_config=job_config)
+    logger.info("Load job %s: %s -> %s", job.job_id, uri, destination)
+    job.result()
+    if job.errors:
+        logger.warning("Load job %s skipped bad records: %s", job.job_id, job.errors[:5])
+    return job.output_rows
 
 
-def count_month_rows(loader: DataLoader, year: int, month: int) -> int:
+def count_month_rows(loader: Loader, year: int, month: int) -> int:
     query = (
         f"SELECT COUNT(*) AS n FROM `{loader.table_ref}` "
         f"WHERE Year = {int(year)} AND Month = {int(month)}"
@@ -486,48 +187,38 @@ def count_month_rows(loader: DataLoader, year: int, month: int) -> int:
     return list(loader.bq_client.query(query).result())[0]["n"]
 
 
-def latest_loaded_month(loader: DataLoader):
+def latest_loaded_month(loader: Loader):
     query = f"SELECT MAX(FlightDate) AS latest FROM `{loader.table_ref}`"
     latest = list(loader.bq_client.query(query).result())[0]["latest"]
     return (latest.year, latest.month) if latest else None
 
 
-def load_month(loader: DataLoader, year: int, month: int) -> dict:
-    """Load one month into flights_raw. A month that is already there is left alone."""
+def load_month(loader: Loader, year: int, month: int) -> dict:
+    """Load one month into its partition of flights_raw. A month that is already there is left alone."""
+    label = f"{year}-{month:02d}"
+    table = monthly_table(loader)
     rows = count_month_rows(loader, year, month)
     if rows:
-        logger.info(f"{year}-{month:02d} already has {rows:,} rows, not loading it again")
-        return {"month": f"{year}-{month:02d}", "status": "already_loaded", "rows": rows}
+        logger.info("%s already has %s rows, not loading it again", label, f"{rows:,}")
+        return {"month": label, "status": "already_loaded", "rows": rows}
 
-    gcs_path = collect_data_to_gcs(year, month, loader.bucket_name)
-    if not gcs_path:
-        raise HTTPException(
-            status_code=502,
-            detail=f"No CSV found in the BTS download for {year}-{month:02d}",
-        )
+    with tempfile.TemporaryDirectory() as folder:
+        path = download_month(year, month, folder)
+        if path is None:
+            raise HTTPException(status_code=404, detail=f"BTS has not published {label}")
+        check_columns(path, table.schema)
+        uri = upload_month(loader, path, year, month)
 
-    stats = loader.load_year_range(
-        start_year=year,
-        end_year=year,
-        start_month=month,
-        end_month=month,
-        batch_size=25
-    )
-
-    loader.print_summary(stats)
-
-    failed_batches = stats.get("failed_batches", 0)
-    if failed_batches or not stats.get("successful_batches"):
-        print(f"⚠️  Load failed: {failed_batches} batches failed")
-        raise HTTPException(
-            status_code=502,
-            detail=f"BigQuery load failed for {year}-{month:02d}. The CSV is at {gcs_path}",
-        )
-    print("✅ All batches loaded successfully!")
-    return {"month": f"{year}-{month:02d}", "status": "loaded", "gcs_path": gcs_path}
+    try:
+        loaded = load_partition(loader, table, uri, year, month)
+    except Exception as e:
+        logger.exception("Loading %s failed", label)
+        raise HTTPException(status_code=502, detail=f"BigQuery load failed for {label}. The CSV is at {uri}: {e}")
+    logger.info("%s loaded: %s rows", label, f"{loaded:,}")
+    return {"month": label, "status": "loaded", "rows": loaded, "gcs_path": uri}
 
 
-def refresh_serving(loader: DataLoader) -> dict:
+def refresh_serving(loader: Loader) -> dict:
     """Recompute the batch views, so the serving layer reflects the master dataset."""
     try:
         return serving_layer.refresh(loader.bq_client, loader.project_id, loader.dataset_id)
@@ -564,6 +255,8 @@ def collect_next_months(bucket_name: Optional[str] = None):
 
 @router.post("/collect-data/{year}/{month}")
 def to_big_query(year: int, month: int, bucket_name: Optional[str] = None):
+    if not 1 <= month <= 12:
+        raise HTTPException(status_code=422, detail="month must be 1 to 12")
     loader = make_loader(bucket_name)
     result = load_month(loader, year, month)
     result["serving"] = refresh_serving(loader)

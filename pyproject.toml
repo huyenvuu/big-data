@@ -19,7 +19,6 @@ dependencies = [
     "seaborn==0.13.2",
     "fastapi>=0.119.1,<0.120",  # newer releases break the Prefect 3.4.24 server
     "numpy<2.0",
-    "beautifulsoup4>=4.14.3",
     "uvicorn>=0.40.0",
 ]
 

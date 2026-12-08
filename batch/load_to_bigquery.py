@@ -4,6 +4,9 @@ This is how flights_raw gets its full history, including 1990-1999, which BTS no
 longer serves. Months already in the table are skipped, so the command can be rerun.
 A month whose row count differs from the master dataset is reported and left alone.
 
+Each month replaces its own partition (WRITE_TRUNCATE on flights_raw$YYYYMM), so a month
+loaded twice, for example by a retry after a lost response, is still there only once.
+
 Columns that the master dataset does not keep stay empty in flights_raw.
 
 Usage:
@@ -66,19 +69,41 @@ def table_months(client, table_ref):
     return {(row["Year"], row["Month"]): row["n"] for row in client.query(query).result()}
 
 
+def partition(table_ref, year, month):
+    """The partition of one month in a table partitioned by month."""
+    return f"{table_ref}${year}{month:02d}"
+
+
+# BigQuery type -> Arrow type, for the empty columns of complete()
+ARROW_TYPES = {
+    "INTEGER": pa.int64(), "INT64": pa.int64(), "FLOAT": pa.float64(), "FLOAT64": pa.float64(),
+    "STRING": pa.string(), "DATE": pa.date32(), "BOOLEAN": pa.bool_(), "BOOL": pa.bool_(),
+}
+
+
+def complete(data, schema):
+    """Add the table's other columns, empty, so the upload has exactly the table's schema."""
+    for field in schema:
+        if field.name not in data.column_names:
+            data = data.append_column(pa.field(field.name, ARROW_TYPES[field.field_type], nullable=True),
+                                      pa.nulls(data.num_rows, ARROW_TYPES[field.field_type]))
+    return data
+
+
 def load_month(client, table, master, year, month):
-    data = prepare(pq.read_table(parquet_path(master, year, month)))
+    data = complete(prepare(pq.read_table(parquet_path(master, year, month))), table.schema)
     buffer = io.BytesIO()
     pq.write_table(data, buffer)
     buffer.seek(0)
-    fields = {field.name: field for field in table.schema}
     config = bigquery.LoadJobConfig(
         source_format=bigquery.SourceFormat.PARQUET,
-        write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
-        # The table's own types and modes for the columns being uploaded
-        schema=[fields[name] for name in data.column_names],
+        # Replaces only this month; a row of another month fails the job
+        write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+        # The table's own schema, so replacing a partition never touches the table's columns
+        schema=table.schema,
     )
-    client.load_table_from_file(buffer, table.reference, job_config=config).result()
+    destination = partition(f"{table.project}.{table.dataset_id}.{table.table_id}", year, month)
+    client.load_table_from_file(buffer, destination, job_config=config).result()
 
 
 def check_table(client, table_ref):
@@ -89,6 +114,12 @@ def check_table(client, table_ref):
             f"{table_ref} is partitioned by day. The full history needs about 13,600 days and "
             "BigQuery allows 10,000 partitions per table. Create the table again with "
             "setup/setup_bigquery.py, which partitions it by month."
+        )
+    if not (partitioning and partitioning.type_ == bigquery.TimePartitioningType.MONTH
+            and partitioning.field == "FlightDate"):
+        raise SystemExit(
+            f"{table_ref} is not partitioned by month on FlightDate, so a month cannot replace its own "
+            "partition. Create the table again with setup/setup_bigquery.py."
         )
     return table
 

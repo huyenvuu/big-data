@@ -4,7 +4,6 @@ version = "0.1.0"
 description = "Monthly batch endpoint of the AERO pipeline"
 requires-python = "==3.10.18"
 dependencies = [
-    "beautifulsoup4>=4.14.3",
     "fastapi>=0.119.1",
     "google-cloud-bigquery==3.40.0",
     "google-cloud-storage==3.4.1",
