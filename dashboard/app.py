@@ -55,10 +55,10 @@ def view(name):
         return None
 
 
-def bars(data, x, y, title, y_title, x_sort=None):
+def bars(data, x, y, title, y_title, x_sort=None, color=BLUE):
     return (
         alt.Chart(data, title=title)
-        .mark_bar(color=BLUE, cornerRadiusEnd=3)
+        .mark_bar(color=color, cornerRadiusEnd=3)
         .encode(
             x=alt.X(f"{x}:O", title=None, sort=x_sort),
             y=alt.Y(f"{y}:Q", title=y_title),
@@ -68,10 +68,10 @@ def bars(data, x, y, title, y_title, x_sort=None):
     )
 
 
-def line(data, x, y, title, y_title):
+def line(data, x, y, title, y_title, color=BLUE):
     return (
         alt.Chart(data, title=title)
-        .mark_line(color=BLUE, strokeWidth=2, point=True)
+        .mark_line(color=color, strokeWidth=2, point=alt.OverlayMarkDef(color=color))
         .encode(
             x=alt.X(f"{x}:O", title=None),
             y=alt.Y(f"{y}:Q", title=y_title),
@@ -83,8 +83,21 @@ def line(data, x, y, title, y_title):
 
 def show(left, right):
     a, b = st.columns(2)
-    a.altair_chart(left, use_container_width=True)
-    b.altair_chart(right, use_container_width=True)
+    card(a, left)
+    card(b, right)
+
+
+def chart_card(chart, **_):
+    card(st, chart)
+
+
+def table_card(data, **options):
+    with st.container(border=True):
+        st.dataframe(data, **options)
+
+
+def section(title):
+    st.markdown(f'<div class="section">{title}</div>', unsafe_allow_html=True)
 
 
 @st.fragment(run_every="30s")
@@ -124,7 +137,7 @@ def live_tab():
         ].copy()
         table["route_dep_delay15_rate"] *= 100
         table["scheduled_departure"] = table["scheduled_departure"].str.slice(0, 16).str.replace("T", " ")
-        st.dataframe(
+        table_card(
             table,
             hide_index=True,
             use_container_width=True,
@@ -148,7 +161,7 @@ def live_tab():
             recent["departures"] >= MIN_SAMPLE
         )
         recent["Cancelled (%)"] = (100 * recent["cancelled"] / recent["flights"]).where(recent["flights"] >= MIN_SAMPLE)
-        st.subheader("Unified view: last 90 batch days, then the speed layer")
+        section("Unified view: last 90 batch days, then the speed layer")
         st.caption(
             f"A gap between the layers means BTS has not published those months and the speed layer was not running. "
             f"A rate is drawn only for days with at least {MIN_SAMPLE} flights behind it."
@@ -157,7 +170,7 @@ def live_tab():
         first, last = recent["flight_date"].min(), recent["flight_date"].max() + pd.Timedelta(days=1)
         span = [alt.DateTime(year=d.year, month=d.month, date=d.day) for d in (first, last)]
         for column, base in (("Departed 15+ min late (%)", "departures"), ("Cancelled (%)", "flights")):
-            st.altair_chart(
+            chart_card(
                 alt.Chart(recent.dropna(subset=[column]), title=column)
                 .mark_circle(size=45)
                 .encode(
@@ -282,16 +295,19 @@ def run_status(progress):
             )
         else:
             st.success(f"Run finished in {took} s.")
+    tests = []
     if "broker_killed" in started:
-        st.warning(
+        tests.append(
             f"A Kafka broker was killed on purpose {started['broker_killed'] - events[0]['time']} s "
             "into the run. The other two keep copies of its partitions and take over."
         )
     if "executor_deleted" in started:
-        st.warning(
+        tests.append(
             f"An executor was deleted on purpose {started['executor_deleted'] - events[0]['time']} s "
             "into the run. Spark replaces it and the job goes on."
         )
+    if tests:
+        st.info("**Fault tolerance test** (planned, not an error)\n\n" + "\n".join(f"- {t}" for t in tests))
     return True
 
 
@@ -309,7 +325,7 @@ def cassandra_session(address):
 
 def served_windows(airport):
     """The latest windows of one airport, read from its partition in the serving store."""
-    st.subheader("Serving store")
+    section("Serving store")
     try:
         session = cassandra_session(CASSANDRA)
         started = time.monotonic()
@@ -329,7 +345,7 @@ def served_windows(airport):
         frame = pd.DataFrame(rows)
         for column in ("delay15_rate", "cancel_rate"):
             frame[column] = (100 * frame[column]).round(1)
-        st.dataframe(frame, hide_index=True, use_container_width=True)
+        table_card(frame, hide_index=True, use_container_width=True)
 
 
 @st.fragment(run_every="3s")
@@ -361,7 +377,7 @@ def stream_tab():
     chosen = windows[windows["origin"] == airport].sort_values("window_start")
     for column, title in (("delay15_rate", "Departed 15+ min late (%)"), ("cancel_rate", "Cancelled (%)")):
         data = chosen.assign(percent=100 * chosen[column])
-        st.altair_chart(
+        chart_card(
             alt.Chart(data, title=f"{airport}: {title}")
             .mark_line(color=BLUE, point=True)
             .encode(
@@ -377,7 +393,7 @@ def stream_tab():
         served_windows(airport)
 
     found = stream_frame("alerts")
-    st.subheader("Alerts: airport hours far above the airport's usual level")
+    section("Alerts: airport hours far above the airport's usual level")
     if found is None:
         st.caption("No alerts. They need the job to be started with --baseline.")
     else:
@@ -385,7 +401,7 @@ def stream_tab():
         found["window_start"] = pd.to_datetime(found["window_start"], utc=True).dt.tz_localize(None)
         for column in ("delay15_rate", "usual_delay15_rate", "cancel_rate", "usual_cancel_rate"):
             found[column] *= 100
-        st.dataframe(
+        table_card(
             found.sort_values(["window_start", "flights"], ascending=False)[
                 ["window_start", "origin", "flights", "delay15_rate", "usual_delay15_rate", "cancel_rate", "usual_cancel_rate"]
             ],
@@ -402,7 +418,7 @@ def stream_tab():
             },
         )
 
-    st.subheader("Micro-batches")
+    section("Micro-batches")
     shown = batches.assign(number=range(1, len(batches) + 1))
     show(
         line(shown, "number", "rows_per_second", "Rows processed per second", "Rows/s"),
@@ -431,17 +447,17 @@ def history_tab():
     y["flights_million"] = y["total_flights"] / 1e6
     show(
         bars(y, "Year", "flights_million", "Scheduled flights per year", "Million"),
-        line(y, "Year", "avg_departure_delay", "Average departure delay", "Minutes"),
+        line(y, "Year", "avg_departure_delay", "Average departure delay", "Minutes", YELLOW),
     )
     show(
-        line(y, "Year", "delay_rate_15min", "Departures delayed 15+ minutes", "%"),
-        line(y, "Year", "cancellation_rate", "Cancellation rate", "%"),
+        line(y, "Year", "delay_rate_15min", "Departures delayed 15+ minutes", "%", ORANGE),
+        line(y, "Year", "cancellation_rate", "Cancellation rate", "%", MAGENTA),
     )
 
     causes = y[y["Year"] >= 2004].melt("Year", list(CAUSES), "cause", "minutes")
     if not causes.empty:
         causes["cause"] = causes["cause"].map(CAUSES)
-        st.altair_chart(
+        chart_card(
             alt.Chart(causes, title="Delay minutes by cause, flights arriving 15+ minutes late (2004 on)")
             .mark_bar(stroke="white", strokeWidth=1)
             .encode(
@@ -453,11 +469,11 @@ def history_tab():
                 ),
                 tooltip=["Year:O", "cause:N", alt.Tooltip("minutes:Q", format=",.0f")],
             )
-            .properties(height=300),
+            .properties(height=250),
             use_container_width=True,
         )
 
-    st.subheader("Cycles, all years")
+    section("Cycles, all years")
     cycle = st.radio("Group by", ["Month", "Day of week", "Departure hour"], horizontal=True)
     name, key = {"Month": ("monthly_trends.csv", "Month"), "Day of week": ("day_of_week.csv", "day_name"),
                  "Departure hour": ("departure_hour.csv", "departure_hour")}[cycle]
@@ -469,14 +485,14 @@ def history_tab():
     elif cycle == "Day of week":
         order = list(data["day_name"])
     show(
-        bars(data, key, "delay_rate_15min", "Departures delayed 15+ minutes", "%", order),
-        bars(data, key, "cancellation_rate", "Cancellation rate", "%", order),
+        bars(data, key, "delay_rate_15min", "Departures delayed 15+ minutes", "%", order, ORANGE),
+        bars(data, key, "cancellation_rate", "Cancellation rate", "%", order, MAGENTA),
     )
 
-    st.subheader("Largest airlines and busiest routes, all years")
+    section("Largest airlines and busiest routes, all years")
     for name, key, label in (("top_airlines.csv", "Reporting_Airline", "Airline code"), ("top_routes.csv", "route", "Route")):
         data = csv(ANALYTICS, name)
-        st.dataframe(
+        table_card(
             data[[key, "total_flights", "delay_rate_15min", "cancellation_rate", "avg_departure_delay"]],
             hide_index=True,
             use_container_width=True,
@@ -513,7 +529,7 @@ def anomaly_tab():
         tooltip=["flight_date:T", alt.Tooltip("Cancelled (%):Q", format=".1f"), alt.Tooltip("score:Q", format=".1f")],
     )
     st.caption("Blue: daily cancellation rate. Orange: days flagged as abnormal against their seasonal baseline.")
-    st.altair_chart((base + dots).properties(height=320), use_container_width=True)
+    chart_card((base + dots).properties(height=270), use_container_width=True)
     st.caption(
         "Reasons are the codes the airlines reported, available from June 2003. 'Known disruption' is matched "
         "against a short hand-made list (ml/reference_events.csv), so an empty cell does not mean nothing happened."
@@ -524,7 +540,7 @@ def anomaly_tab():
     for column in ("peak_cancel_rate", "baseline_at_peak", "main_reason_share", "top_airline_share"):
         e[column] *= 100
     e["reference_event"] = e["reference_event"].fillna("")
-    st.dataframe(
+    table_card(
         e[["start", "end", "reference_event", "excess_cancellations", "peak_cancel_rate", "baseline_at_peak",
            "main_reason", "top_airports", "top_airline", "top_airline_share"]],
         hide_index=True,
@@ -574,7 +590,7 @@ def model_tab():
     )
 
     test["top10pct_delay_rate"] *= 100
-    st.dataframe(
+    table_card(
         test[["model", "roc_auc", "pr_auc", "brier", "log_loss", "top10pct_delay_rate", "top10pct_lift"]],
         hide_index=True,
         use_container_width=True,
@@ -605,16 +621,238 @@ def model_tab():
         .mark_bar(color=BLUE, cornerRadiusEnd=3)
         .encode(x=alt.X("importance:Q", title="Importance"), y=alt.Y("feature:N", sort="-x", title=None),
                 tooltip=["feature:N", alt.Tooltip("importance:Q", format=".3f")])
-        .properties(height=320)
+        .properties(height=270)
     )
     title = f"Calibration of {info['best_model'].lower()} on {info['test_year']} (grey: perfect)"
-    show((diagonal + points).properties(height=320, title=title), features)
+    show((diagonal + points).properties(height=270, title=title), features)
     st.caption("Where the blue line falls below the grey one, the model overstates the risk. Do not read high probabilities literally.")
 
 
+STYLE = """
+<style>
+.section {font-size: 1.05rem; font-weight: 700; margin: 14px 0 2px; padding-left: 10px; border-left: 4px solid #257de0;}
+.stApp {background: #f5f7fb;}
+header[data-testid="stHeader"], #MainMenu, footer, .stDeployButton {display: none;}
+.block-container {padding: .8rem 1.5rem 2rem; max-width: 1680px;}
+.stTabs [data-baseweb="tab-list"] {gap: 4px; border-bottom: 1px solid #e3e8f0;}
+.stTabs [data-baseweb="tab"] {padding: 6px 18px; border-radius: 8px 8px 0 0;}
+.stTabs [aria-selected="true"] {background: #e8f0fe;}
+div[data-testid="stMetric"], .kpi {background: #ffffff; border: 1px solid #e3e8f0; border-radius: 10px; padding: 10px 16px;}
+div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stVerticalBlock"]
+    > div[data-testid="stElementContainer"] div[data-testid="stVegaLiteChart"]),
+div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stVerticalBlock"]
+    > div[data-testid="stElementContainer"] div[data-testid="stDataFrame"]) {
+    background: #ffffff; border-color: #e3e8f0; border-radius: 10px;}
+.top {display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;}
+.brand {font-size: 1.35rem; font-weight: 700; letter-spacing: .3px;}
+.brand span {color: #64748b; font-weight: 400; font-size: .95rem; margin-left: 10px;}
+.pill {border: 1px solid #e3e8f0; background: #ffffff; border-radius: 20px; padding: 4px 12px; font-size: .78rem; color: #475569;
+    margin-left: 8px;}
+.kpi .label {color: #64748b; font-size: .74rem; text-transform: uppercase; letter-spacing: .8px;}
+.kpi .value {font-size: 1.9rem; font-weight: 700; line-height: 1.25;}
+.kpi .foot {display: flex; justify-content: space-between; align-items: flex-end; font-size: .78rem; color: #64748b;
+    white-space: nowrap; gap: 8px; overflow: hidden;}
+.kpi .foot svg {flex: 0 1 112px; min-width: 0;}
+.good {color: #0f9d6b;} .bad {color: #d93a3a;}
+.status {text-align: right; color: #64748b; font-size: .85rem; padding-top: 1.9rem;}
+div[data-testid="stMetricValue"] {font-size: 1.8rem;}
+div[data-testid="stMetricLabel"] * {white-space: normal;}
+@media (max-width: 1700px) {html {font-size: 14px;}}
+</style>
+"""
+
+
+def card(column, chart):
+    with column.container(border=True):
+        st.altair_chart(chart, use_container_width=True)
+
+
+def spark(values, color):
+    """A small trend line drawn inside a KPI card."""
+    low, high = min(values), max(values)
+    step = 110 / max(len(values) - 1, 1)
+    points = " ".join(f"{i * step:.1f},{28 - 26 * (v - low) / ((high - low) or 1):.1f}" for i, v in enumerate(values))
+    return ('<svg width="112" height="30" viewBox="0 0 112 30" preserveAspectRatio="none">'
+            f'<polyline fill="none" stroke="{color}" stroke-width="1.8" points="{points}"/></svg>')
+
+
+def kpi(column, label, value, change, higher_is_good, against, trend, color):
+    note = ""
+    if change is not None:
+        good = (change >= 0) == higher_is_good
+        note = f'<span class="{"good" if good else "bad"}">{"▲" if change >= 0 else "▼"} {abs(change):.1f}%</span> {against}'
+    column.markdown(
+        f'<div class="kpi"><div class="label">{label}</div><div class="value">{value}</div>'
+        f'<div class="foot"><div>{note}</div>{spark(trend, color)}</div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def totals(days):
+    departures = days["departures"].sum()
+    return {
+        "flights": days["flights"].sum(),
+        "delayed": 100 * days["dep_delayed15"].sum() / departures,
+        "cancelled": 100 * days["cancelled"].sum() / days["flights"].sum(),
+        "minutes": (days["avg_dep_delay_minutes"] * days["departures"]).sum() / departures,
+    }
+
+
+def rates(days, key):
+    grouped = days.groupby(key, as_index=False)[["flights", "cancelled", "departures", "dep_delayed15"]].sum()
+    grouped["delayed_pct"] = 100 * grouped["dep_delayed15"] / grouped["departures"]
+    grouped["cancelled_pct"] = 100 * grouped["cancelled"] / grouped["flights"]
+    return grouped
+
+
+def ranking(data, label, value, title, color):
+    return (
+        alt.Chart(data, title=title)
+        .mark_bar(color=color, cornerRadiusEnd=3)
+        .encode(
+            x=alt.X(f"{value}:Q", title=None),
+            y=alt.Y(f"{label}:N", sort="-x", title=None, axis=alt.Axis(labelOverlap=False)),
+            tooltip=[f"{label}:N", alt.Tooltip(f"{value}:Q", format=",.2f", title=title)],
+        )
+        .properties(height=250)
+    )
+
+
+def daily_batch():
+    days = view("batch_daily")
+    if days is None:
+        return None
+    days = days.copy()
+    days["flight_date"] = pd.to_datetime(days["flight_date"])
+    days["year"] = days["flight_date"].dt.year
+    days["month"] = days["flight_date"].dt.month
+    return days
+
+
+def period_filter(days):
+    """The years the Overview covers, next to the state of the data behind the dashboard."""
+    low, high = int(days["year"].min()), int(days["year"].max())
+    left, right = st.columns([2, 3])
+    picked = left.slider("Overview period", low, high, (low, high), key="overview_years") if low < high else (low, high)
+    live = view("serving_live_flights")
+    speed = "🟢 Speed layer has flights" if live is not None and not live.empty else "⚪ Speed layer idle"
+    right.markdown(
+        f'<div class="status">🟢 Batch layer through {days["flight_date"].max():%d %b %Y} &nbsp;·&nbsp; {speed}'
+        f' &nbsp;·&nbsp; {len(days):,} days &nbsp;·&nbsp; {days["flights"].sum():,.0f} flights</div>',
+        unsafe_allow_html=True,
+    )
+    return picked
+
+
+def overview_tab(days):
+    """The state of the whole network on one screen."""
+    if days is None:
+        st.info("No overview yet. Run serving.local_serving first.")
+        return
+    period = period_filter(days)
+    selected = days[days["year"].between(*period)]
+    latest = selected[selected["year"] == period[1]]
+    last_day = latest["flight_date"].max()
+    # The same part of the year before, so a year that is not complete is compared fairly
+    before = days[(days["year"] == period[1] - 1) & (days["flight_date"] <= last_day - pd.DateOffset(years=1))]
+    now, previous = totals(latest), totals(before) if len(before) else None
+    yearly = rates(selected, "year")
+    minutes = selected.groupby("year").apply(lambda t: totals(t)["minutes"], include_groups=False)
+
+    def change(name):
+        return None if previous is None else 100 * (now[name] / previous[name] - 1)
+
+    against = f"{period[1]} vs {period[1] - 1}"
+    whole = totals(selected)
+    a, b, c, d = st.columns(4)
+    kpi(a, "Scheduled flights", f"{whole['flights'] / 1e6:,.1f}M", change("flights"), True, against, list(yearly["flights"]), BLUE)
+    kpi(b, "Departed 15+ min late", f"{whole['delayed']:.2f}%", change("delayed"), False, against,
+        list(yearly["delayed_pct"]), ORANGE)
+    kpi(c, "Cancellation rate", f"{whole['cancelled']:.2f}%", change("cancelled"), False, against,
+        list(yearly["cancelled_pct"]), MAGENTA)
+    kpi(d, "Avg departure delay", f"{whole['minutes']:.1f} min", change("minutes"), False, against, list(minutes), YELLOW)
+    st.write("")
+
+    monthly = rates(selected.assign(when=selected["flight_date"].dt.to_period("M").dt.to_timestamp()), "when")
+    # A 12-month average takes the seasons out, so the long trend can be read
+    smooth = monthly[["flights", "departures", "dep_delayed15"]].rolling(12, min_periods=1).sum()
+    monthly["million"] = monthly["flights"].rolling(12, min_periods=1).mean() / 1e6
+    monthly["delayed_pct"] = 100 * smooth["dep_delayed15"] / smooth["departures"]
+    x = alt.X("when:T", title=None)
+    volume = alt.Chart(monthly).mark_area(color=BLUE, opacity=0.3, line={"color": BLUE}).encode(
+        x=x, y=alt.Y("million:Q", title="Flights (million)"),
+        tooltip=[alt.Tooltip("when:T", format="%b %Y"), alt.Tooltip("million:Q", format=".2f")])
+    late = alt.Chart(monthly).mark_line(color=ORANGE, strokeWidth=2.2).encode(
+        x=x, y=alt.Y("delayed_pct:Q", title="Delayed 15+ (%)"),
+        tooltip=[alt.Tooltip("when:T", format="%b %Y"), alt.Tooltip("delayed_pct:Q", format=".1f")])
+    left, right = st.columns([2, 1])
+    card(left, alt.layer(volume, late).resolve_scale(y="independent")
+         .properties(height=250, title="12-month average: flights a month (blue), late departures (orange)"))
+    reasons = ["carrier", "weather", "nas", "security"]
+    shares = pd.DataFrame({
+        "reason": ["Carrier", "Weather", "Air system", "Security"],
+        "count": [selected[f"cancelled_{r}"].sum() for r in reasons],
+    })
+    card(right, alt.Chart(shares, title="Cancellations by recorded reason (2003 on)").mark_arc(innerRadius=48, outerRadius=78).encode(
+        theta="count:Q",
+        color=alt.Color("reason:N", title=None, scale=alt.Scale(range=[BLUE, ORANGE, AQUA, YELLOW]),
+                        legend=alt.Legend(orient="right")),
+        tooltip=["reason:N", alt.Tooltip("count:Q", format=",")]).properties(height=250))
+
+    cells = rates(selected, ["year", "month"])
+    cells["name"] = [MONTHS[m - 1] for m in cells["month"]]
+    card(st, alt.Chart(cells, title="Late departures by month and year (%)").mark_rect(stroke="#ffffff").encode(
+        x=alt.X("year:O", title=None), y=alt.Y("name:N", sort=MONTHS, title=None, axis=alt.Axis(labelOverlap=False)),
+        color=alt.Color("delayed_pct:Q", title="%", scale=alt.Scale(scheme="orangered")),
+        tooltip=["year:O", "name:N", alt.Tooltip("delayed_pct:Q", format=".1f")]).properties(height=250))
+
+    hours = csv(ANALYTICS, "departure_hour.csv")
+    airlines = csv(ANALYTICS, "top_airlines.csv")
+    routes = csv(ANALYTICS, "top_routes.csv")
+    left, middle, right = st.columns(3)
+    if hours is not None:
+        card(left, bars(hours, "departure_hour", "delay_rate_15min", "Late departures by hour (%)", "%").properties(height=250))
+    if airlines is not None:
+        card(middle, ranking(airlines.head(10).assign(million=lambda t: t["total_flights"] / 1e6),
+                             "Reporting_Airline", "million", "Largest airlines (million flights)", BLUE))
+    if routes is not None:
+        card(right, ranking(routes.head(10).assign(thousand=lambda t: t["total_flights"] / 1e3),
+                            "route", "thousand", "Busiest routes (thousand flights)", AQUA))
+    st.caption("Hour, airline and route charts come from the historical analysis and do not follow the period filter.")
+
+    events = csv(ANOMALY, "anomaly_events.csv")
+    if events is not None:
+        events = events[pd.to_datetime(events["start"]).dt.year.between(*period)]
+        worst = events.nlargest(8, "excess_cancellations").copy()
+        worst["peak_cancel_rate"] *= 100
+        worst["reference_event"] = worst["reference_event"].fillna("—")
+        section("Largest disruptions")
+        table_card(
+            worst[["start", "end", "reference_event", "excess_cancellations", "peak_cancel_rate"]],
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "start": "From",
+                "end": "To",
+                "reference_event": "Known disruption",
+                "excess_cancellations": st.column_config.NumberColumn("Excess cancellations", format="%d"),
+                "peak_cancel_rate": st.column_config.ProgressColumn("Peak cancelled (%)", format="%.0f",
+                                                                    min_value=0, max_value=100),
+            },
+        )
+
+
 st.set_page_config(page_title="AERO", layout="wide")
-st.title("AERO: US domestic air traffic")
-live, stream, history, anomalies, model = st.tabs(["Live", "Stream", "History", "Abnormal days", "Delay prediction"])
+st.markdown(STYLE, unsafe_allow_html=True)
+days = daily_batch()
+st.markdown(
+    '<div class="top"><div class="brand">AERO<span>US domestic air traffic · operations analytics</span></div>'
+    '<div><span class="pill">Lambda architecture</span><span class="pill">Spark · Kafka · Cassandra</span></div></div>',
+    unsafe_allow_html=True,
+)
+overview, live, stream, history, anomalies, model = st.tabs(["Overview", "Live", "Stream", "History", "Abnormal days", "Delay prediction"])
+with overview:
+    overview_tab(days)
 with live:
     live_tab()
 with stream:

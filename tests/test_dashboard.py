@@ -42,7 +42,7 @@ def texts(elements):
 def test_runs_with_no_results_at_all(folders):
     app = run()
     assert not app.exception
-    assert len(app.tabs) == 5
+    assert len(app.tabs) == 6
     assert "No streaming results yet" in texts(app.info)
 
 
@@ -72,9 +72,9 @@ def test_a_failed_run_says_so(folders):
 
 def test_faults_injected_on_purpose_are_reported(folders):
     status(folders, "topic", "replay", "broker_killed", "stream", "executor_deleted", "verify", "done")
-    warnings = texts(run().warning)
-    assert "Kafka broker was killed on purpose" in warnings
-    assert "executor was deleted on purpose" in warnings
+    notes = texts(run().info)
+    assert "Kafka broker was killed on purpose" in notes
+    assert "executor was deleted on purpose" in notes
 
 
 def test_progress_follows_the_messages_the_job_has_read(folders):

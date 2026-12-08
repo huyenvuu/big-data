@@ -44,7 +44,7 @@ flowchart LR
 | Speed | Live flights from the API into BigQuery; windowed statistics on the stream | `aviation_stack/`, `streaming/` |
 | Serving | Views defined once in SQL, for BigQuery and Spark | `us_bearu_monthly/app/sql/`, `serving/` |
 | Analysis | Charts over the whole history, abnormal cancellation days, arrival delay prediction | `analytics/`, `ml/` |
-| Presentation | Dashboard with the tabs Live, Stream, History, Abnormal days, Delay prediction | `dashboard/` |
+| Presentation | Dashboard with the tabs Overview, Live, Stream, History, Abnormal days, Delay prediction | `dashboard/` |
 | Storage | HDFS for the history and the stream checkpoint, Cassandra for the stream's results | `k8s/hdfs*.yaml`, `streaming/cassandra_schema.cql` |
 | Infrastructure | Local Kubernetes cluster, Google Cloud scripts, CI | `k8s/`, `setup/`, `.github/` |
 
