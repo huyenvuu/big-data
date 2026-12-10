@@ -94,7 +94,7 @@ python -m serving.local_serving --speed-only --speed /out/aviation_flights_us --
 The dashboard (`dashboard/`) reads those four output folders:
 
 ```bash
-docker build -t aero-dashboard dashboard
+docker build -f dashboard/dockerfile -t aero-dashboard .   # from the repository root
 docker run -p 8501:8501 -v /path/to/out:/out \
   -e AERO_SERVING=/out/serving -e AERO_ANALYTICS=/out/analytics_full \
   -e AERO_ANOMALY=/out/anomaly -e AERO_MODEL=/out/delay_model aero-dashboard
