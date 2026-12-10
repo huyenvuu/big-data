@@ -1,9 +1,12 @@
+# Build from the repository root, so the image also gets the Spark-free delay model:
+#   docker build -f dashboard/dockerfile -t aero-dashboard .
 FROM python:3.10.18-slim-bookworm
 
 WORKDIR /app
-COPY requirements.txt .
+COPY dashboard/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py .
+COPY ml/portable.py ml/portable.py
+COPY dashboard/app.py .
 
 EXPOSE 8501
 CMD ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true", "--theme.base=light", "--theme.backgroundColor=#ffffff", "--theme.secondaryBackgroundColor=#ffffff", "--theme.primaryColor=#257de0", "--browser.gatherUsageStats=false"]

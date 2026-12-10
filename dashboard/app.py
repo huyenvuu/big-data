@@ -4,21 +4,27 @@ Folders are given by environment variables:
   AERO_SERVING    output of serving.local_serving
   AERO_ANALYTICS  output of analytics.run_local
   AERO_ANOMALY    output of ml.anomaly_days
-  AERO_MODEL      output of ml.delay_prediction
-  AERO_STREAM     output of streaming.window_stats
+  AERO_MODEL      output of ml.delay_prediction, with the exported model in portable/
+  AERO_STREAM     output of streaming.window_stats, and of ml.score_stream in predictions/
   AERO_CASSANDRA  host:port of the Cassandra that streaming.window_stats --cassandra writes to (optional)
 
 Run: streamlit run dashboard/app.py
 """
 
+import datetime as dt
 import json
 import os
 import socket
+import sys
 import time
 
 import altair as alt
 import pandas as pd
 import streamlit as st
+
+# ml/portable.py is next to dashboard/ in the repository, and next to app.py in the image
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from ml.portable import load as load_portable  # noqa: E402
 
 SERVING = os.environ.get("AERO_SERVING", "output/serving")
 ANALYTICS = os.environ.get("AERO_ANALYTICS", "analytics/output")
@@ -560,7 +566,180 @@ def anomaly_tab():
     )
 
 
+@st.cache_resource
+def portable_model(folder, changed):
+    """The exported model; changed (when model.json was written) loads it again after a new training."""
+    return load_portable(folder)
+
+
+def flight_form():
+    section("Predict one flight")
+    folder = os.path.join(MODEL, "portable")
+    spec = os.path.join(folder, "model.json")
+    if not os.path.exists(spec):
+        st.info("No exported model yet. ml.delay_prediction writes it to portable/ next to its results.")
+        return
+    model = portable_model(folder, os.path.getmtime(spec))
+    airlines = sorted(key[0] for key in model.history["airline_rate"])
+    origins = sorted({origin for origin, _ in model.routes})
+    first, second, third, fourth = st.columns(4)
+    airline = first.selectbox("Airline", airlines, index=airlines.index("DL") if "DL" in airlines else 0,
+                              key="predict_airline")
+    number = second.text_input("Flight number", "1", key="predict_number").strip()
+    origin = third.selectbox("From", origins, index=origins.index("ATL") if "ATL" in origins else 0, key="predict_origin")
+    destinations = sorted(dest for start, dest in model.routes if start == origin)
+    dest = fourth.selectbox("To", destinations, key="predict_dest")
+    first, second, third, _ = st.columns(4)
+    day = first.date_input("Date", dt.date.today(), key="predict_date")
+    leaves = second.time_input("Scheduled departure (local)", dt.time(8, 0), step=900, key="predict_departure")
+    arrives = third.time_input("Scheduled arrival (local)", dt.time(10, 30), step=900, key="predict_arrival")
+
+    result = model.predict(airline, number, origin, dest, day, leaves.hour * 100 + leaves.minute,
+                           arrives.hour * 100 + arrives.minute)
+    p, usual, inputs = result["probability"], model.spec["overall_rate"], result["inputs"]
+    first, second, third = st.columns(3)
+    first.metric("Chance of arriving 15+ min late", f"{100 * p:.1f}%",
+                 f"{100 * (p - usual):+.1f} points against an average flight", delta_color="inverse")
+    second.metric("Average flight", f"{100 * usual:.1f}%")
+    third.metric("Flagged from", f"{100 * model.threshold:.0f}%")
+    if result["delayed"]:
+        st.warning(f"Flagged: at {100 * model.threshold:.0f}% or more the model expects this flight to be late.")
+    else:
+        st.success(f"Not flagged: below the {100 * model.threshold:.0f}% the model flags from.")
+
+    hour, landing = leaves.hour, arrives.hour
+    history = pd.DataFrame([
+        (f"Route {origin} → {dest}", inputs["route_rate"]),
+        (f"{airline}{number} on this route", inputs["flight_rate"]),
+        (f"Airline {airline}", inputs["airline_rate"]),
+        (f"{airline} at {origin}", inputs["airline_origin_rate"]),
+        (f"Departures from {origin} at {hour}:00", inputs["origin_hour_rate"]),
+        (f"Arrivals at {dest} at {landing}:00", inputs["dest_hour_rate"]),
+        (f"Airport {origin}", inputs["origin_rate"]),
+        (f"Airport {dest}", inputs["dest_rate"]),
+    ], columns=["group", "percent"]).assign(percent=lambda t: 100 * t["percent"])
+    schedule = pd.DataFrame([
+        ("Distance (miles)", inputs["Distance"]),
+        ("Scheduled gate to gate (min)", inputs["CRSElapsedTime"]),
+        (f"Departures from {origin} in that hour, average day", inputs["origin_hour_departures"]),
+        (f"Arrivals at {dest} in that hour, average day", inputs["dest_hour_arrivals"]),
+    ], columns=["input", "value"])
+    left, right = st.columns(2)
+    with left:
+        table_card(history, hide_index=True, use_container_width=True, column_config={
+            "group": "Arrived 15+ min late in the past",
+            "percent": st.column_config.NumberColumn("%", format="%.1f"),
+        })
+    with right:
+        table_card(schedule, hide_index=True, use_container_width=True, column_config={
+            "input": "From the schedule",
+            "value": st.column_config.NumberColumn("Value", format="%.0f"),
+        })
+    low, high = model.spec.get("history_years", ["?", "?"])
+    st.caption(
+        f"{model.spec['model']}, version {model.spec.get('version', '?')}. History from {low} to {high}; "
+        f"a group without history counts as an average flight ({100 * usual:.1f}%). Weather is not an input."
+    )
+
+
+def scored_frame():
+    """Flights scored by ml.score_stream, the latest score of each."""
+    scored = stream_frame("predictions")
+    if scored is None or scored.empty:
+        return None
+    scored = scored[scored["origin"] != "ZZZ"].copy()
+    scored["scheduled_departure"] = pd.to_datetime(scored["scheduled_departure"], utc=True).dt.tz_localize(None)
+    # A flight sent twice may be scored in two micro-batches; keep its latest score
+    return scored.sort_values("scored_at").drop_duplicates(["flight_date", "flight", "origin"], keep="last")
+
+
+def outcome_check(scored):
+    """Predictions against what happened, for the flights whose arrival is known."""
+    known = scored[scored["arrival_delay_minutes"].notna()].copy()
+    if len(known) < MIN_SAMPLE:
+        return
+    known["late"] = (known["arrival_delay_minutes"] >= 15).astype(int)
+    flagged = known["predicted_delayed"] == 1
+    section("Predictions against what happened")
+    a, b, c = st.columns(3)
+    a.metric("Arrived 15+ min late", f"{100 * known['late'].mean():.1f}%")
+    b.metric("Late among flagged flights", f"{100 * known.loc[flagged, 'late'].mean():.1f}%" if flagged.any() else "n/a")
+    c.metric("Late flights that were flagged",
+             f"{100 * flagged[known['late'] == 1].mean():.1f}%" if known["late"].any() else "n/a")
+    known["bin"] = (known["delay_probability"] * 10).clip(upper=9).astype(int)
+    bins = known.groupby("bin").agg(flights=("late", "size"), predicted=("delay_probability", "mean"), observed=("late", "mean"))
+    bins = bins[bins["flights"] >= MIN_SAMPLE].assign(predicted=lambda t: 100 * t["predicted"],
+                                                      observed=lambda t: 100 * t["observed"])
+    if len(bins) >= 2:
+        top = float(bins[["predicted", "observed"]].max().max())
+        diagonal = alt.Chart(pd.DataFrame({"x": [0, top], "y": [0, top]})).mark_line(color="#c2c2c2").encode(x="x:Q", y="y:Q")
+        points = alt.Chart(bins.reset_index()).mark_line(color=ORANGE, point=True).encode(
+            x=alt.X("predicted:Q", title="Predicted delay probability (%)"),
+            y=alt.Y("observed:Q", title="Arrived 15+ min late (%)"),
+            tooltip=[alt.Tooltip("predicted:Q", format=".1f"), alt.Tooltip("observed:Q", format=".1f"), "flights:Q"],
+        )
+        chart_card((diagonal + points).properties(height=250, title="Scored flights by predicted probability (grey: perfect)"),
+                   use_container_width=True)
+    st.caption(f"{len(known):,} scored flights whose arrival delay is known; cancelled and diverted flights have none.")
+
+
+@st.fragment(run_every="10s")
+def scored_flights():
+    section("Flights in the stream, scored as they arrive")
+    scored = scored_frame()
+    if scored is None:
+        st.info("No scored flights yet. Run ml.score_stream on the replayed flights.")
+        return
+    a, b, c = st.columns(3)
+    a.metric("Flights scored", f"{len(scored):,}")
+    b.metric("Flagged as likely late", f"{100 * scored['predicted_delayed'].mean():.1f}%")
+    c.metric("Average predicted probability", f"{100 * scored['delay_probability'].mean():.1f}%")
+    busiest = scored["origin"].value_counts().head(30).index.tolist()
+    airport = st.selectbox("Departure airport", ["All airports"] + busiest, key="scored_airport")
+    shown = scored if airport == "All airports" else scored[scored["origin"] == airport]
+    # 20 bins of 5 points each; a probability of 1 goes into the last one
+    counts = (shown["delay_probability"] * 20).astype(int).clip(upper=19).value_counts()
+    histogram = pd.DataFrame({"from": counts.index * 5, "to": counts.index * 5 + 5, "flights": counts.values})
+    chart_card(
+        alt.Chart(histogram, title=f"{airport}: flights by predicted probability")
+        .mark_bar(color=BLUE)
+        .encode(
+            x=alt.X("from:Q", bin="binned", title="Chance of 15+ min late (%)"),
+            x2="to:Q",
+            y=alt.Y("flights:Q", title="Flights"),
+            tooltip=["from:Q", "to:Q", "flights:Q"],
+        )
+        .properties(height=220),
+        use_container_width=True,
+    )
+    shown = shown.sort_values("delay_probability", ascending=False).head(200).assign(
+        percent=lambda t: 100 * t["delay_probability"], flagged=lambda t: t["predicted_delayed"] == 1)
+    table_card(
+        shown[["scheduled_departure", "flight", "origin", "dest", "percent", "flagged", "arrival_delay_minutes"]],
+        hide_index=True,
+        use_container_width=True,
+        column_config={
+            "scheduled_departure": st.column_config.DatetimeColumn("Scheduled departure", format="YYYY-MM-DD HH:mm"),
+            "flight": "Flight",
+            "origin": "From",
+            "dest": "To",
+            "percent": st.column_config.ProgressColumn("Chance of 15+ min late (%)", format="%.0f", min_value=0, max_value=100),
+            "flagged": st.column_config.CheckboxColumn("Flagged"),
+            "arrival_delay_minutes": st.column_config.NumberColumn("Arrival delay (min)", format="%d"),
+        },
+    )
+    latest = scored.iloc[-1]
+    st.caption(f"The 200 riskiest flights shown. Scored with {latest['model']}, version {latest['model_version']}.")
+    outcome_check(scored)
+
+
 def model_tab():
+    model_results()
+    flight_form()
+    scored_flights()
+
+
+def model_results():
     metrics = csv(MODEL, "metrics.csv")
     if metrics is None:
         st.info("No model results yet. Run ml.delay_prediction first.")

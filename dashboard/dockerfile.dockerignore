@@ -1,0 +1,5 @@
+# The context is the repository root; send only what the image copies (out/ alone is gigabytes)
+*
+!dashboard/requirements.txt
+!dashboard/app.py
+!ml/portable.py
