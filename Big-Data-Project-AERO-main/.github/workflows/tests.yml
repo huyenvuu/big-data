@@ -1,0 +1,52 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  # deploy.yml runs these before it deploys
+  workflow_call:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run tests
+        run: uv run --frozen pytest -q
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Python (ruff)
+        run: uvx ruff check .
+
+      - name: Shell scripts (shellcheck)
+        run: shellcheck -S warning $(git ls-files '*.sh')
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell scripts
+        run: for f in $(git ls-files '*.sh'); do bash -n "$f" || exit 1; done
+
+      - name: Build the images
+        run: |
+          docker build -t aero-api us_bearu_monthly
+          docker build -t aero-dashboard dashboard

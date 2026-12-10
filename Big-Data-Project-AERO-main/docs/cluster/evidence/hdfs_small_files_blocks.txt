@@ -1,0 +1,12 @@
+== /history/flights
+ Total size:	1808799903 B
+ Total files:	468
+ Total blocks (validated):	468 (avg. block size 3864957 B)
+ Total size:	0 B
+ Total files:	0
+== /work/bench/merged
+ Total size:	1987067220 B
+ Total files:	15
+ Total blocks (validated):	22 (avg. block size 90321237 B)
+ Total size:	0 B
+ Total files:	0

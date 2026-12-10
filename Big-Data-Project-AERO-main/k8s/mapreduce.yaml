@@ -1,0 +1,58 @@
+# A Hadoop Streaming MapReduce job: batch_daily from the CSV that mapreduce/export_csv.py wrote.
+# Run by k8s/mapreduce.sh, which puts mapper.py and reducer.py into the ConfigMap mr-scripts.
+#
+# The cluster has no YARN (no memory left for a ResourceManager and NodeManagers next to Kafka
+# and Spark), so the job runs with Hadoop's LocalJobRunner: the real MapReduce code path
+# (input splits, map, combiner, sort and shuffle, reduce, output committer) inside one pod,
+# reading from and writing to HDFS.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mapreduce
+  namespace: aero
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      enableServiceLinks: false
+      containers:
+        - name: mapreduce
+          image: apache/hadoop:3.3.6
+          imagePullPolicy: Never
+          command: ["bash", "-ec"]
+          args:
+            - |
+              python3 --version || { echo "python3 is missing in this image" >&2; exit 1; }
+              hdfs dfs -test -e "$INPUT" || { echo "No input in $INPUT: run mapreduce/export_csv.py first" >&2; exit 1; }
+              hdfs dfs -rm -r -f -skipTrash "$OUTPUT"
+              started=$(date +%s)
+              hadoop jar /opt/hadoop/share/hadoop/tools/lib/hadoop-streaming-3.3.6.jar \
+                -D mapreduce.framework.name=local \
+                -D mapreduce.job.name=aero-mr-batch-daily \
+                -D mapreduce.job.reduces=1 \
+                -D mapreduce.task.io.sort.mb=64 \
+                -files /scripts/mapper.py,/scripts/reducer.py \
+                -mapper "python3 mapper.py" \
+                -combiner "python3 reducer.py combine" \
+                -reducer "python3 reducer.py" \
+                -input "$INPUT" -output "$OUTPUT"
+              echo "MR_SECONDS=$(( $(date +%s) - started ))"
+              echo "== First lines of the result"
+              hdfs dfs -cat "$OUTPUT/part-*" | head -5
+          env:
+            # NOTE [THONG NHAT TEN]: duong dan dau vao/ra tren HDFS, giong mapreduce/export_csv.py va compare.py
+            - {name: INPUT, value: /mr/input/flights_csv}
+            - {name: OUTPUT, value: /mr/output/batch_daily}
+            - {name: HADOOP_CLIENT_OPTS, value: "-Xmx512m"}
+          resources:
+            limits: {memory: 1Gi}
+          volumeMounts:
+            - {name: scripts, mountPath: /scripts}
+            - {name: conf, mountPath: /opt/hadoop/etc/hadoop/core-site.xml, subPath: core-site.xml}
+            - {name: conf, mountPath: /opt/hadoop/etc/hadoop/hdfs-site.xml, subPath: hdfs-site.xml}
+      volumes:
+        - name: scripts
+          configMap: {name: mr-scripts}
+        - name: conf
+          configMap: {name: hadoop-conf}

@@ -1,0 +1,64 @@
+$ DESCRIBE TABLE aero.airport_windows
+CREATE TABLE aero.airport_windows (
+    origin text,
+    window_start timestamp,
+    avg_delay_minutes double,
+    cancel_rate double,
+    cancelled bigint,
+    delay15_rate double,
+    delayed15 bigint,
+    departures bigint,
+    flights bigint,
+    max_delay_minutes int,
+    window_end timestamp,
+    PRIMARY KEY (origin, window_start)
+) WITH CLUSTERING ORDER BY (window_start DESC)
+    AND additional_write_policy = '99p'
+    AND bloom_filter_fp_chance = 0.01
+    AND caching = {'keys': 'ALL', 'rows_per_partition': 'NONE'}
+    AND cdc = false
+    AND comment = ''
+    AND compaction = {'class': 'org.apache.cassandra.db.compaction.SizeTieredCompactionStrategy', 'max_threshold': '32', 'min_threshold': '4'}
+    AND compression = {'chunk_length_in_kb': '16', 'class': 'org.apache.cassandra.io.compress.LZ4Compressor'}
+    AND memtable = 'default'
+    AND crc_check_chance = 1.0
+    AND default_time_to_live = 0
+    AND extensions = {}
+    AND gc_grace_seconds = 864000
+    AND max_index_interval = 2048
+    AND memtable_flush_period_in_ms = 0
+    AND min_index_interval = 128
+    AND read_repair = 'BLOCKING'
+    AND speculative_retry = '99p';
+
+$ SELECT ... FROM aero.airport_windows WHERE origin = 'ATL' LIMIT 5   (one partition)
+ origin | window_start                    | flights | cancelled | delayed15 | delay15_rate
+--------+---------------------------------+---------+-----------+-----------+--------------
+    ATL | 2024-07-22 05:00:00.000000+0000 |       1 |         0 |         1 |            1
+    ATL | 2024-07-22 04:00:00.000000+0000 |       3 |         0 |         3 |            1
+    ATL | 2024-07-22 03:00:00.000000+0000 |       3 |         0 |         3 |            1
+    ATL | 2024-07-22 02:00:00.000000+0000 |       7 |         0 |         7 |            1
+    ATL | 2024-07-22 01:00:00.000000+0000 |       8 |         0 |         8 |            1
+(5 rows)
+
+$ SELECT count(*) FROM aero.airport_windows
+ count
+-------
+ 22230
+(1 rows)
+$ SELECT count(*) FROM aero.airline_windows
+ count
+-------
+  2555
+(1 rows)
+$ SELECT count(*) FROM aero.alerts
+ count
+-------
+  2024
+(1 rows)
+
+$ TRACING ON; the same partition query
+Tracing session: 3d212dc0-f1e7-11f1-ac94-cda8ca1038b3
+                                           Executing single-partition query on airport_windows [ReadStage-1] | 2026-12-07 02:38:09.145000 | 10.244.1.46 |          74065 | 127.0.0.1
+                                                        Read 5 live rows and 0 tombstone cells [ReadStage-1] | 2026-12-07 02:38:09.146002 | 10.244.1.46 |          75150 | 127.0.0.1
+                                                                                            Request complete | 2026-12-07 02:38:09.154777 | 10.244.1.46 |          75777 | 127.0.0.1

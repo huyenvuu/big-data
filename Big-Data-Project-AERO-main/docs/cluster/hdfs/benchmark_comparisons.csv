@@ -1,0 +1,7 @@
+case,before,before_seconds,after,after_seconds,speedup
+1 file format,CSV,3.34,Parquet,0.72,4.64
+2 partition pruning,unpartitioned,0.61,by year and month,0.42,1.45
+3 join with route table,sort-merge join,8.97,broadcast join,2.37,3.78
+4 five queries on one subset,read each time,6.3,cached once,8.88,0.71
+5 route view shuffle,"200 partitions, no AQE",6.73,adaptive execution,6.35,1.06
+6 small files,468 monthly files,6.23,14 merged files,4.62,1.35

@@ -1,0 +1,32 @@
+{
+  "windows": 22230,
+  "windows_that_differ": 0,
+  "batch_flights": 145318,
+  "stream_flights": 145318,
+  "windows_over_counted": 0,
+  "missing_flights": 0,
+  "airline_windows": {
+    "windows": 2555,
+    "windows_that_differ": 0,
+    "batch_flights": 435954,
+    "stream_flights": 435954,
+    "windows_over_counted": 0
+  },
+  "cassandra": {
+    "airport_windows": {
+      "windows": 22230,
+      "windows_that_differ": 0,
+      "batch_flights": 145318,
+      "stream_flights": 145318,
+      "windows_over_counted": 0
+    },
+    "airline_windows": {
+      "windows": 2555,
+      "windows_that_differ": 0,
+      "batch_flights": 435954,
+      "stream_flights": 435954,
+      "windows_over_counted": 0
+    }
+  },
+  "dropped_late_by_watermark": 0
+}

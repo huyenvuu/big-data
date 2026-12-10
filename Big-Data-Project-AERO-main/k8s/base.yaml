@@ -1,0 +1,94 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aero
+---
+# The Spark driver creates its executor pods with this account
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spark
+  namespace: aero
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: spark-edit
+  namespace: aero
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: edit
+subjects:
+  - kind: ServiceAccount
+    name: spark
+    namespace: aero
+---
+# spark-submit and the replay producer run inside this pod
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spark-client
+  namespace: aero
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: spark-client}
+  template:
+    metadata:
+      labels: {app: spark-client}
+    spec:
+      serviceAccountName: spark
+      containers:
+        - name: client
+          image: aero-spark:latest
+          imagePullPolicy: Never
+          command: ["sleep", "infinity"]
+          volumeMounts:
+            - {name: data, mountPath: /data, readOnly: true}
+            - {name: shared, mountPath: /shared}
+      volumes:
+        - name: data
+          hostPath: {path: /data}
+        - name: shared
+          hostPath: {path: /shared}
+---
+# Web UI of finished and running applications, read from the event logs
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: history-server
+  namespace: aero
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: history-server}
+  template:
+    metadata:
+      labels: {app: history-server}
+    spec:
+      containers:
+        - name: history
+          image: aero-spark:latest
+          imagePullPolicy: Never
+          command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.history.HistoryServer"]
+          env:
+            - name: SPARK_HISTORY_OPTS
+              value: "-Dspark.history.fs.logDirectory=file:///shared/spark-events -Dspark.history.fs.update.interval=5s"
+          ports:
+            - containerPort: 18080
+          volumeMounts:
+            - {name: shared, mountPath: /shared}
+      volumes:
+        - name: shared
+          hostPath: {path: /shared}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: history-server
+  namespace: aero
+spec:
+  selector: {app: history-server}
+  ports:
+    - port: 18080

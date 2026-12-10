@@ -1,0 +1,9 @@
+{
+  "windows": 6396,
+  "windows_that_differ": 0,
+  "batch_flights": 40637,
+  "stream_flights": 40637,
+  "windows_over_counted": 0,
+  "missing_flights": 0,
+  "dropped_late_by_watermark": 0
+}

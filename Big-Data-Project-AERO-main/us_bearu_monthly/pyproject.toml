@@ -1,0 +1,12 @@
+[project]
+name = "aero-monthly-api"
+version = "0.1.0"
+description = "Monthly batch endpoint of the AERO pipeline"
+requires-python = "==3.10.18"
+dependencies = [
+    "fastapi>=0.119.1",
+    "google-cloud-bigquery==3.40.0",
+    "google-cloud-storage==3.4.1",
+    "requests==2.32.5",
+    "uvicorn>=0.40.0",
+]

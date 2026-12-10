@@ -1,0 +1,84 @@
+# Three Kafka brokers in KRaft mode, one per node of the cluster, each with its own log volume.
+# Topics keep three copies and accept a write only while two are in sync, so one broker can be lost.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  namespace: aero
+spec:
+  clusterIP: None
+  # The brokers must find each other before any of them is ready
+  publishNotReadyAddresses: true
+  selector: {app: kafka}
+  ports:
+    - {name: client, port: 9092}
+    - {name: controller, port: 9093}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka
+  namespace: aero
+spec:
+  serviceName: kafka
+  replicas: 3
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: kafka}
+  template:
+    metadata:
+      labels: {app: kafka}
+    spec:
+      # Kubernetes would otherwise set KAFKA_* variables that the image reads as settings
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 1000
+      tolerations:
+        - {key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule}
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels: {app: kafka}
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: kafka
+          image: apache/kafka:3.7.1
+          command: ["bash", "-c"]
+          # Broker kafka-N is node N+1 and is reached under its own name
+          args:
+            - |
+              export KAFKA_NODE_ID=$((${HOSTNAME##*-} + 1))
+              export KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://$HOSTNAME.kafka.aero.svc.cluster.local:9092
+              exec /etc/kafka/docker/run
+          env:
+            - {name: KAFKA_PROCESS_ROLES, value: "broker,controller"}
+            - {name: KAFKA_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093"}
+            - {name: KAFKA_CONTROLLER_LISTENER_NAMES, value: "CONTROLLER"}
+            - {name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"}
+            - name: KAFKA_CONTROLLER_QUORUM_VOTERS
+              value: "1@kafka-0.kafka.aero.svc.cluster.local:9093,2@kafka-1.kafka.aero.svc.cluster.local:9093,3@kafka-2.kafka.aero.svc.cluster.local:9093"
+            - {name: KAFKA_DEFAULT_REPLICATION_FACTOR, value: "3"}
+            - {name: KAFKA_MIN_INSYNC_REPLICAS, value: "2"}
+            - {name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "3"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, value: "3"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR, value: "2"}
+            - {name: KAFKA_LOG_DIRS, value: "/var/lib/kafka/data/log"}
+            - {name: KAFKA_HEAP_OPTS, value: "-Xms160m -Xmx256m"}
+          ports:
+            - containerPort: 9092
+            - containerPort: 9093
+          readinessProbe:
+            tcpSocket: {port: 9092}
+            periodSeconds: 5
+          resources:
+            limits: {memory: 640Mi}
+          volumeMounts:
+            - {name: log, mountPath: /var/lib/kafka/data}
+  volumeClaimTemplates:
+    - metadata:
+        name: log
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests: {storage: 2Gi}

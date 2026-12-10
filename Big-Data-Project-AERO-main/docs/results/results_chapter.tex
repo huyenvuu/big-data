@@ -1,0 +1,314 @@
+% Results chapter of the AERO report.
+% Needs: amsmath, booktabs, graphicx, hyperref (with url), tabularx.
+% Figures are read from figures/ next to this file. Numbers come from the CSV files
+% in anomaly/, delay_model/ and ../../analytics/output/.
+
+\section{RESULTS}
+\label{sec:results}
+
+All results in this chapter were produced by running the pipeline with Spark~3.5.4 in local
+mode, inside Docker on one machine (12 CPU threads, about 7.7\,GB of memory for Docker).
+The batch and serving queries are written once and are meant to run unchanged on BigQuery,
+but the cloud deployment was not executed, so no cloud timing or cost is reported.
+
+\subsection{Dataset}
+
+\begin{table}[ht]
+\centering
+\begin{tabularx}{\linewidth}{lX}
+\toprule
+Source & U.S. Bureau of Transportation Statistics, On-Time Performance \\
+Period analysed & October 1987 to December 2024 (447 months) \\
+Scheduled flights & 223,888,374 \\
+Airline codes & 34 \\
+Origin and destination airports & 432 and 434 \\
+Columns kept & 28 \\
+\bottomrule
+\end{tabularx}
+\caption{The master dataset.}
+\end{table}
+
+BTS no longer served the 120 months of 1990--1999 when the data was collected. Those months
+(52,694,390 flights) come from the ``Data Expo 2009'' copy of the same BTS table on Harvard
+Dataverse\footnote{\url{https://doi.org/10.7910/DVN/HG7NV7}}. The two sources were compared on
+1989 and 2000, which both provide: flight, cancellation, diversion and delay figures are
+identical in every month. Only the distance column differs (missing for 0.5\% of the 1989
+rows of the Dataverse copy; its total for 2000 differs by 0.001\%).
+
+\subsection{Historical analysis}
+
+Over the whole period, 1.86\% of scheduled flights were cancelled, 17.16\% of departures left
+15 minutes late or more, and the average departure delay was 8.8~minutes.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{figures/delays_by_year.png}
+\caption{Yearly delays, traffic, cancellations and causes of delay.}
+\end{figure}
+
+\begin{itemize}
+\item \textbf{Years.} The share of late departures was highest in 2007 (21.56\%) and 2022
+(21.34\%) and lowest in 2020 (9.10\%) and 1992 (11.20\%). The cancellation rate was highest in
+2020 (5.99\%) and 2001 (3.87\%) and lowest in 1991 (0.86\%).
+\item \textbf{Months.} December has the most late departures (21.4\%) and September the fewest
+(12.8\%). January has the highest cancellation rate (3.0\%) and November the lowest (1.0\%).
+\item \textbf{Days of the week.} Friday is the worst day for late departures (19.6\%), Tuesday
+the best (15.4\%).
+\item \textbf{Hours.} The share of late departures rises from about 6\% for flights scheduled
+at 06:00 to 25.8\% at 20:00 (Figure~\ref{fig:hour}).
+\item \textbf{Causes of delay.} From 2004 to 2024, for flights arriving at least 15 minutes
+late, the delay minutes were attributed to a late incoming aircraft (38.4\%), the carrier
+(31.6\%), the National Air System (24.6\%), weather (5.3\%) and security (0.2\%).
+\item \textbf{Reasons for cancellation.} Of the 2,594,596 cancellations that carry a reason
+code (recorded from June 2003), weather accounts for 41.8\%, the carrier for 33.1\%, the
+National Air System for 15.8\% and security for 9.3\%. The security share is almost entirely
+due to 2020, when 84.4\% of coded cancellations were reported as security, against none in
+2019 and 2024 after rounding. Without 2020 the shares are 46.0\%, 36.3\%, 17.5\% and 0.1\%.
+The 2020 codes are probably related to the COVID-19 pandemic, but the data does not say so,
+and they should not be read as security incidents.
+\end{itemize}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{figures/departure_hour.png}
+\caption{Traffic, delays and cancellations by scheduled departure hour.}
+\label{fig:hour}
+\end{figure}
+
+\subsection{Batch and speed layers combined}
+
+The scheduled batch flow was run once on the local master dataset. It added the 21 months from
+January 2025 to September 2026 and found two later months not yet published, which brought the
+master dataset to 468 months and 236,188,991 flights. The analyses in the other sections stop
+at the end of 2024.
+
+The combined daily view then held 14,247 rows: 14,245 days from the batch layer
+(1 October 1987 to 30 September 2026) and two days from the speed layer (2 and 3 December
+2026). No day appears twice, and the batch rows add up to the flight count of the master
+dataset. The speed layer held 179 U.S. domestic flights from a short collection window of the
+AviationStack API, and all of them could be placed next to the three-year history of their
+route (7,702 routes). Only two of these flights had departed, so no delay rate of the speed
+layer is reported: the run shows that the layers join correctly, not how current traffic
+behaves.
+
+\subsection{Days with abnormal cancellation rates}
+
+\subsubsection{Method}
+
+A day $d$ is compared with its seasonal neighbourhood $N(d)$: the days within 30 calendar days
+of the same date, in the same year and up to three years on either side, leaving out the seven
+days before and after $d$. With $r_d$ the share of flights cancelled on day $d$,
+\[
+b_d = \operatorname{median}_{i \in N(d)} r_i, \qquad
+s_d = \max\bigl(1.4826 \cdot \operatorname{median}_{i \in N(d)} |r_i - b_d|,\; 0.005\bigr),
+\qquad z_d = \frac{r_d - b_d}{s_d}.
+\]
+A day is flagged when $z_d \ge 5$ and $r_d - b_d \ge 0.03$. Flagged days separated by at most
+one other day form one event. Daily counts are computed with Spark SQL; the baseline is
+computed on the resulting daily table with pandas. The median and the median absolute deviation
+keep other bad days from distorting the baseline. The method looks both backwards and forwards
+in time: it describes history and is not a real-time alarm.
+
+\subsubsection{Findings}
+
+Of 13,607 days, 660 (4.9\%) are flagged and form 315 events. The flagged days hold 4.8\% of all
+flights but 30.3\% of all cancellations.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{figures/anomaly_timeline.png}
+\caption{Daily cancellation rate, 1987--2024, with the flagged days.}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabularx}{\linewidth}{llrrX}
+\toprule
+From & To & Excess cancellations & Peak rate & Listed disruption, or main airline \\
+\midrule
+2020-03-18 & 2020-05-11 & 236,988 & 53.1\% & COVID-19 pandemic \\
+2001-09-11 & 2001-09-26 & 88,268 & 100.0\% & September 11 attacks \\
+1998-08-29 & 1998-09-18 & 27,034 & 11.9\% & Not listed; Northwest, 88\% of cancellations \\
+2022-12-22 & 2022-12-29 & 25,862 & 27.6\% & Winter Storm Elliott, Southwest \\
+2021-12-24 & 2022-01-09 & 23,935 & 15.4\% & Not listed; 60\% coded as carrier \\
+1989-03-04 & 1989-03-20 & 19,379 & 16.3\% & Not listed; Eastern, 75\% of cancellations \\
+2021-02-13 & 2021-02-19 & 13,545 & 25.4\% & Texas winter storm \\
+2011-02-01 & 2011-02-04 & 12,994 & 33.6\% & Groundhog Day blizzard \\
+2010-02-06 & 2010-02-12 & 12,854 & 23.4\% & Mid-Atlantic blizzards \\
+2014-01-02 & 2014-01-07 & 12,290 & 19.0\% & Polar vortex \\
+\bottomrule
+\end{tabularx}
+\caption{The ten largest events. Excess cancellations are those above the baseline on the flagged days.}
+\end{table}
+
+\subsubsection{Check against known disruptions}
+
+To check the detector, 28 well-known disruptions were listed by hand
+(Table~\ref{tab:reference}). The detector flags days within 27 of them. It misses the
+Northeast blackout of 14--15 August 2003: the cancellation rates of those days (4.3\% and
+6.0\%, against a baseline of 1.6\%) give scores of 2.7 and 4.4, below the threshold. Of the 25
+largest events, 14 overlap a disruption of the list.
+
+Three large events that were not on the list were looked up after the results were seen. Their
+dates and airlines agree with the strike at Eastern Air Lines in March
+1989\footnote{\url{https://reuther.wayne.edu/node/11259}}, the strike at USAir in October 1992
+(5--11 October; 7,471 excess cancellations, 96\% of cancellations by
+USAir)\footnote{\url{https://www.upi.com/Archives/1992/10/05/Some-8000-USAir-workers-go-on-strike/6927718257600/}}
+and the Northwest pilots' strike from late August
+1998\footnote{\url{https://www.npr.org/1998/09/04/1024792/northwest}}. Because they were found
+after the fact, they are not counted in the 27 of 28.
+
+This check has clear limits. The list was written by hand, mostly from large and well-known
+events, which are the easiest to detect. The sources were attached afterwards and no date was
+changed to fit them or the results; some differ by a day or so from the source (for example,
+NOAA dates the January 1996 storm 6--8 January while the list uses 7--10, and Tampa airport
+closed for Hurricane Milton a day before the listed window). Finally, the check measures how
+many listed disruptions are found. It does not measure how many of the 315 events are real
+disruptions.
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{rrrrr}
+\toprule
+Minimum score & Minimum excess rate & Flagged days & Events & Listed disruptions found \\
+\midrule
+3 & 0.02 & 1,203 & 590 & 28 of 28 \\
+4 & 0.03 & 827 & 400 & 28 of 28 \\
+\textbf{5} & \textbf{0.03} & \textbf{660} & \textbf{315} & \textbf{27 of 28} \\
+6 & 0.03 & 550 & 257 & 25 of 28 \\
+8 & 0.05 & 343 & 149 & 23 of 28 \\
+\bottomrule
+\end{tabular}
+\caption{Sensitivity to the two thresholds; the row in bold is the one used.}
+\end{table}
+
+\begin{table}[ht]
+\centering
+\footnotesize
+\begin{tabular}{llcc}
+\toprule
+Disruption & Dates used & Found & Source \\
+\midrule
+Storm of the Century & 1993-03-12 to 15 & yes & \href{https://www.weather.gov/jan/superstorm_march_1993}{NWS} \\
+Blizzard of 1996 & 1996-01-07 to 10 & yes & \href{https://www.cpc.ncep.noaa.gov/products/assessments/assess_96/winter.html}{NOAA CPC} \\
+Midwest blizzard & 1999-01-02 to 05 & yes & \href{https://cimss.ssec.wisc.edu/satellite-blog/archives/20363}{CIMSS} \\
+Hurricane Floyd & 1999-09-15 to 17 & yes & \href{https://www.nhc.noaa.gov/data/tcr/AL081999_Floyd.pdf}{NHC} \\
+September 11 attacks & 2001-09-11 to 16 & yes & \href{https://www.fox26houston.com/news/faa-9-11-closing-us-airspace-first-time-history}{FOX 26} \\
+Presidents' Day blizzard & 2003-02-15 to 18 & yes & \href{https://ncei.noaa.gov/sotc/snow/200302}{NCEI} \\
+Northeast blackout & 2003-08-14 to 15 & \textbf{no} & \href{https://www.pbs.org/newshour/politics/politics-july-dec03-power_08-15}{PBS} \\
+Hurricane Katrina & 2005-08-28 to 30 & yes & \href{https://www.aviationpros.com/home/news/10432414/katrina-forces-more-flight-cancellations}{AviationPros} \\
+Mid-Atlantic blizzards & 2010-02-05 to 11 & yes & \href{https://www.bts.gov/archive/publications/special_reports_and_issue_briefs/special_report/2010_07/feb10}{BTS} \\
+Northeast blizzard & 2010-12-26 to 28 & yes & \href{https://www.columbian.com/news/2010/dec/27/flights-resume-at-ny-airports-following-blizzard/}{The Columbian} \\
+Groundhog Day blizzard & 2011-02-01 to 03 & yes & \href{https://www.weather.gov/lot/2011blizzard}{NWS} \\
+Hurricane Irene & 2011-08-27 to 29 & yes & \href{https://www.npr.org/sections/thetwo-way/2011/08/27/139995251/more-than-9-000-flights-cancelled-due-to-irene}{NPR} \\
+Hurricane Sandy & 2012-10-28 to 31 & yes & \href{https://www.washingtontimes.com/news/2012/oct/30/travelers-sandys-aggravation-spans-globe/}{Washington Times} \\
+Polar vortex & 2014-01-02 to 07 & yes & \href{https://www.aljazeera.com/news/2014/1/7/thousands-of-us-flights-cancelled-due-to-cold}{Al Jazeera} \\
+Chicago control centre fire & 2014-09-26 to 28 & yes & \href{https://www.npr.org/sections/thetwo-way/2014/09/26/351737896/fire-grounds-hundreds-of-flights-at-chicago-airports}{NPR} \\
+January 2016 blizzard & 2016-01-22 to 24 & yes & \href{https://origin-west-www-wpc.woc.noaa.gov/storm_summaries/event_reviews/2016/Historic_EasternUS_WinterStorm_Jan2016.pdf}{NOAA WPC} \\
+Delta power outage & 2016-08-08 to 09 & yes & \href{https://www.npr.org/sections/thetwo-way/2016/08/09/489308894/delta-air-lines-cancels-nearly-300-additional-flights}{NPR} \\
+Hurricane Harvey & 2017-08-26 to 31 & yes & \href{https://www.aviationpros.com/airports/news/12363993/flights-houston-still-closed-harvey-cancellations-near-9400}{AviationPros} \\
+Hurricane Irma & 2017-09-09 to 12 & yes & \href{https://abc7news.com/post/irma-forces-thousands-of-flights-to-be-canceled/2398502/}{ABC7} \\
+COVID-19 pandemic & 2020-03-15 to 05-15 & yes & \href{https://www.bts.gov/data-spotlight/april-operated-flights-hit-record-lows}{BTS} \\
+Texas winter storm & 2021-02-13 to 18 & yes & \href{https://www.cnbc.com/2021/02/16/texas-winter-storm-prompts-hundreds-of-flight-cancellations.html}{CNBC} \\
+Hurricane Ian & 2022-09-28 to 30 & yes & \href{https://aiaa.org/2022/09/30/as-ian-moves-up-east-coast-airport-closures-and-flight-cancellations-continue/}{AIAA} \\
+Winter Storm Elliott & 2022-12-22 to 29 & yes & \href{https://www.cbsnews.com/news/southwest-airlines-federal-investigation-holiday-debacle-stranded-millions/}{CBS} \\
+FAA NOTAM outage & 2023-01-11 & yes & \href{https://www.faa.gov/newsroom/faa-notam-statement}{FAA} \\
+January 2024 winter storms & 2024-01-12 to 16 & yes & \href{https://fortune.com/2024/01/16/winter-storm-weather-warnings-flights-canceled/}{Fortune} \\
+CrowdStrike outage & 2024-07-19 to 23 & yes & \href{https://www.npr.org/2024/07/23/nx-s1-5049792/deltas-airlines-delays-and-cancelations-prompt-dot-investigation}{NPR} \\
+Hurricane Helene & 2024-09-26 to 27 & yes & \href{https://cbsnews.com/amp/miami/news/hurricane-helene-florida-airport-closures-flight-cancellations-delays}{CBS} \\
+Hurricane Milton & 2024-10-09 to 10 & yes & \href{https://cbsnews.com/newyork/news/hurricane-milton-flight-cancellations-delays-florida-airports}{CBS} \\
+\bottomrule
+\end{tabular}
+\caption{The disruptions used to check the detector.}
+\label{tab:reference}
+\end{table}
+
+\subsection{Predicting arrival delays with Spark MLlib}
+
+\subsubsection{Setup}
+
+The task is to predict, from information known before departure, whether a flight will arrive
+15 minutes late or more. Cancelled and diverted flights are left out. The inputs are the
+calendar (month, day of week, scheduled departure and arrival hour), the distance and scheduled
+duration, how many flights are scheduled at the same airport and hour, and the delay rates of
+the airline, airports, route and flight number. For a flight of year $Y$ these rates use only
+the years $Y-3$ to $Y-1$, so no flight sees its own outcome. The day of the month is left out
+on purpose, because it mainly lets a model memorise the storm dates of the training years.
+
+The models are trained on a sample of 1,500,853 of the 12,410,231 completed flights of 2021 and
+2022, chosen on 2023 and tested on all of 2024. They are compared with two baselines: always
+predicting the average delay rate, and using only the past delay rate of the origin airport at
+that hour. The two models are logistic regression and gradient boosted trees (60 iterations,
+depth 6).
+
+\subsubsection{Results}
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{lrrrrrr}
+\toprule
+ & \multicolumn{1}{c}{2023} & \multicolumn{5}{c}{2024 (test)} \\
+\cmidrule(lr){2-2}\cmidrule(lr){3-7}
+Model & ROC AUC & ROC AUC & PR AUC & Brier & Log loss & Top 10\% \\
+\midrule
+Average rate & 0.500 & 0.500 & 0.208 & 0.1651 & 0.5123 & 20.8\% \\
+Airport and hour history & 0.630 & 0.628 & 0.287 & 0.1598 & 0.4955 & 32.4\% \\
+\textbf{Logistic regression} & \textbf{0.652} & 0.649 & 0.313 & 0.1598 & 0.4944 & 37.4\% \\
+Gradient boosted trees & 0.639 & 0.630 & 0.305 & 0.1642 & 0.5055 & 37.2\% \\
+\bottomrule
+\end{tabular}
+\caption{Model quality. For the Brier score and log loss lower is better. ``Top 10\%'' is the
+share of late flights among the tenth of flights ranked most at risk.}
+\end{table}
+
+Logistic regression had the best ROC AUC on 2023 and was therefore chosen. The result is modest:
+
+\begin{itemize}
+\item On 2024 it improves the ROC AUC from 0.628 to 0.649 over the airport-and-hour baseline.
+Among the 10\% of flights it ranks most at risk, 37.4\% arrived late, against 20.8\% of all
+flights and 32.4\% for the baseline.
+\item Its probabilities are no better than the baseline's: the Brier score is the same to four
+decimals and the log loss is only slightly lower. The boosted trees are worse than the
+baseline on both.
+\item The threshold with the best F1 on 2023 is 0.20. On 2024 it flags 53.0\% of flights, finds
+70.0\% of the late ones and is right 27.5\% of the time (F1 0.395, against 0.345 for flagging
+every flight).
+\item High probabilities are overstated (Figure~\ref{fig:model}, left): where the model
+predicts about 52\%, 39\% of flights were late, and where it predicts about 72\%, 43\% were.
+\end{itemize}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\linewidth]{figures/delay_model.png}
+\caption{Left: calibration of the chosen model on 2024 (bins with at least 500 flights).
+Right: feature importance of the boosted trees.}
+\label{fig:model}
+\end{figure}
+
+The schedule and past delay rates therefore rank flights by risk somewhat, but do not predict
+individual delays well, and the output should be presented as a risk ranking rather than as a
+probability. Information from the day itself, such as weather or the delay of the incoming
+aircraft, is not among the inputs. Given that late incoming aircraft are the largest recorded
+cause of delay, adding it is a natural next step; its benefit was not tested here.
+
+\subsection{Dashboard}
+
+A Streamlit dashboard reads the outputs above and has four views: the live flights next to the
+history of their route together with the combined batch and speed series; the historical
+analysis; the flagged days and events; and the evaluation of the delay model. It was checked
+locally against the outputs of this chapter.
+
+\subsection{Limitations}
+
+\begin{itemize}
+\item Everything was run locally. The cloud deployment was prepared but not executed.
+\item The speed layer sees only a sample of flights, only while it runs, and BTS publishes two
+to three months late, so a gap separates the two layers.
+\item The years 1990--1999 come from a second copy of the BTS data.
+\item Cancellation reasons exist only from June 2003, and the 2020 security codes are unusual.
+\item The anomaly detection is retrospective and checked only against a short, hand-made list.
+\item The delay model has no weather or same-day operational inputs, uses a sample for
+training, was tried with one setting per model, and was tested on a single year.
+\end{itemize}

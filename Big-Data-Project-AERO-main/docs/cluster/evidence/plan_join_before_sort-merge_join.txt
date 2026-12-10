@@ -1,0 +1,95 @@
+== Physical Plan ==
+* HashAggregate (16)
++- Exchange (15)
+   +- * HashAggregate (14)
+      +- * Project (13)
+         +- * SortMergeJoin Inner (12)
+            :- * Sort (6)
+            :  +- Exchange (5)
+            :     +- * Project (4)
+            :        +- * Filter (3)
+            :           +- * ColumnarToRow (2)
+            :              +- Scan parquet  (1)
+            +- * Sort (11)
+               +- Exchange (10)
+                  +- * Filter (9)
+                     +- * ColumnarToRow (8)
+                        +- Scan parquet  (7)
+
+
+(1) Scan parquet 
+Output [4]: [Year#4776, Origin#4784, Dest#4786, DepDelay#4789]
+Batched: true
+Location: InMemoryFileIndex [file:/data/history/flights]
+PushedFilters: [IsNotNull(Year), GreaterThanOrEqual(Year,2022), LessThanOrEqual(Year,2024), IsNotNull(Origin), IsNotNull(Dest)]
+ReadSchema: struct<Year:int,Origin:string,Dest:string,DepDelay:double>
+
+(2) ColumnarToRow [codegen id : 1]
+Input [4]: [Year#4776, Origin#4784, Dest#4786, DepDelay#4789]
+
+(3) Filter [codegen id : 1]
+Input [4]: [Year#4776, Origin#4784, Dest#4786, DepDelay#4789]
+Condition : ((((isnotnull(Year#4776) AND (Year#4776 >= 2022)) AND (Year#4776 <= 2024)) AND isnotnull(Origin#4784)) AND isnotnull(Dest#4786))
+
+(4) Project [codegen id : 1]
+Output [3]: [Origin#4784, Dest#4786, DepDelay#4789]
+Input [4]: [Year#4776, Origin#4784, Dest#4786, DepDelay#4789]
+
+(5) Exchange
+Input [3]: [Origin#4784, Dest#4786, DepDelay#4789]
+Arguments: hashpartitioning(Origin#4784, Dest#4786, 200), ENSURE_REQUIREMENTS, [plan_id=2435]
+
+(6) Sort [codegen id : 2]
+Input [3]: [Origin#4784, Dest#4786, DepDelay#4789]
+Arguments: [Origin#4784 ASC NULLS FIRST, Dest#4786 ASC NULLS FIRST], false, 0
+
+(7) Scan parquet 
+Output [3]: [Origin#4770, Dest#4771, usual_delay#4772]
+Batched: true
+Location: InMemoryFileIndex [file:/shared/bench/route_average]
+PushedFilters: [IsNotNull(Origin), IsNotNull(Dest)]
+ReadSchema: struct<Origin:string,Dest:string,usual_delay:double>
+
+(8) ColumnarToRow [codegen id : 3]
+Input [3]: [Origin#4770, Dest#4771, usual_delay#4772]
+
+(9) Filter [codegen id : 3]
+Input [3]: [Origin#4770, Dest#4771, usual_delay#4772]
+Condition : (isnotnull(Origin#4770) AND isnotnull(Dest#4771))
+
+(10) Exchange
+Input [3]: [Origin#4770, Dest#4771, usual_delay#4772]
+Arguments: hashpartitioning(Origin#4770, Dest#4771, 200), ENSURE_REQUIREMENTS, [plan_id=2444]
+
+(11) Sort [codegen id : 4]
+Input [3]: [Origin#4770, Dest#4771, usual_delay#4772]
+Arguments: [Origin#4770 ASC NULLS FIRST, Dest#4771 ASC NULLS FIRST], false, 0
+
+(12) SortMergeJoin [codegen id : 5]
+Left keys [2]: [Origin#4784, Dest#4786]
+Right keys [2]: [Origin#4770, Dest#4771]
+Join type: Inner
+Join condition: None
+
+(13) Project [codegen id : 5]
+Output [3]: [Origin#4784, DepDelay#4789, usual_delay#4772]
+Input [6]: [Origin#4784, Dest#4786, DepDelay#4789, Origin#4770, Dest#4771, usual_delay#4772]
+
+(14) HashAggregate [codegen id : 5]
+Input [3]: [Origin#4784, DepDelay#4789, usual_delay#4772]
+Keys [1]: [Origin#4784]
+Functions [1]: [partial_avg((DepDelay#4789 - usual_delay#4772))]
+Aggregate Attributes [2]: [sum#4849, count#4850L]
+Results [3]: [Origin#4784, sum#4851, count#4852L]
+
+(15) Exchange
+Input [3]: [Origin#4784, sum#4851, count#4852L]
+Arguments: hashpartitioning(Origin#4784, 200), ENSURE_REQUIREMENTS, [plan_id=2453]
+
+(16) HashAggregate [codegen id : 6]
+Input [3]: [Origin#4784, sum#4851, count#4852L]
+Keys [1]: [Origin#4784]
+Functions [1]: [avg((DepDelay#4789 - usual_delay#4772))]
+Aggregate Attributes [1]: [avg((DepDelay#4789 - usual_delay#4772))#4845]
+Results [2]: [Origin#4784, avg((DepDelay#4789 - usual_delay#4772))#4845 AS excess#4846]
+

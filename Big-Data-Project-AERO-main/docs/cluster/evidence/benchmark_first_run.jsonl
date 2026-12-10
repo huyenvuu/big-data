@@ -1,0 +1,13 @@
+{"case": "1 file format", "variant": "before: CSV", "executors": 2, "seconds": [29.91, 18.36, 7.09], "median_seconds": 18.36}
+{"case": "1 file format", "variant": "after: Parquet", "executors": 2, "seconds": [0.67, 0.71, 0.59], "median_seconds": 0.67}
+{"case": "2 partition pruning", "variant": "before: unpartitioned", "executors": 2, "seconds": [0.94, 0.94, 0.94], "median_seconds": 0.94}
+{"case": "2 partition pruning", "variant": "after: by year and month", "executors": 2, "seconds": [3.17, 3.08, 3.18], "median_seconds": 3.17}
+{"case": "3 join with route table", "variant": "before: sort-merge join", "executors": 2, "seconds": [7.81, 6.97, 6.71], "median_seconds": 6.97}
+{"case": "3 join with route table", "variant": "after: broadcast join", "executors": 2, "seconds": [2.41, 1.6, 2.07], "median_seconds": 2.07}
+{"case": "4 five queries on one subset", "variant": "before: read each time", "executors": 2, "seconds": [3.71, 4.41, 4.06], "median_seconds": 4.06}
+{"case": "4 five queries on one subset", "variant": "after: cached once", "executors": 2, "seconds": [8.49, 8.65, 8.63], "median_seconds": 8.63}
+{"case": "5 route view shuffle", "variant": "before: 200 partitions, no AQE", "executors": 2, "seconds": [4.1, 3.78, 3.84], "median_seconds": 3.84}
+{"case": "5 route view shuffle", "variant": "after: adaptive execution", "executors": 2, "seconds": [3.06, 3.08, 3.11], "median_seconds": 3.08}
+{"case": "scaling: daily view, whole history", "variant": "1 executors", "executors": 1, "seconds": [9.89, 9.24, 9.17], "median_seconds": 9.24}
+{"case": "scaling: daily view, whole history", "variant": "2 executors", "executors": 2, "seconds": [6.13, 5.41, 5.48], "median_seconds": 5.48}
+{"case": "scaling: daily view, whole history", "variant": "3 executors", "executors": 3, "seconds": [7.26, 6.04, 4.82], "median_seconds": 6.04}

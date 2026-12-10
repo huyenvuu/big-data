@@ -1,0 +1,13 @@
+{
+  "train_years": [
+    2021,
+    2022
+  ],
+  "train_rows": 1500853,
+  "train_rows_available": 12410231,
+  "validation_year": 2023,
+  "test_year": 2024,
+  "history_years": 3,
+  "best_model": "Logistic regression",
+  "threshold": 0.2
+}

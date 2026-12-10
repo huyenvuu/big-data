@@ -1,0 +1,25 @@
+/downloads
+/key
+__pycache__
+/.vscode
+.env/
+/google-cloud-sdk/
+*.log
+*.pyc
+.gcloud/
+.terraform/
+*.exe
+.venv/
+jar/
+Results
+# the results chapter and its data; without this "Results" also hides docs/results on Windows and macOS
+!docs/results/
+
+.env
+
+.credentials.json
+
+# local data and results
+/out/
+.pytest_cache/
+/looker/data/

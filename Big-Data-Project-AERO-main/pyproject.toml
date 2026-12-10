@@ -1,0 +1,43 @@
+[project]
+name = "big-data"
+version = "0.1.0"
+description = "AERO: batch, speed and serving layers for US domestic flight data"
+readme = "README.md"
+requires-python = "==3.10.18"
+dependencies = [
+    "db-dtypes>=1.4.0",
+    "google-cloud-bigquery==3.40.0",
+    "google-cloud-storage==3.4.1",
+    "kafka-python==2.2.15",
+    "matplotlib==3.10.8",
+    "pandas==2.3.3",
+    "prefect==3.4.24",
+    "pyspark==3.5.4",
+    "python-dotenv==1.1.1",
+    "pyarrow==14.0.1",
+    "requests==2.32.5",
+    "seaborn==0.13.2",
+    "fastapi>=0.119.1,<0.120",  # newer releases break the Prefect 3.4.24 server
+    "numpy<2.0",
+    "uvicorn>=0.40.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==8.3.4",
+    "ruff>=0.6",
+    "streamlit==1.40.2",  # the dashboard tests; the same versions as dashboard/requirements.txt
+    "altair==5.5.0",
+    "httpx>=0.27",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+extend-exclude = ["docs/results/make_figures.py"]
+
+[tool.ruff.lint]
+# Errors, pyflakes and whitespace: bugs and noise, not style opinions
+select = ["E", "F", "W"]

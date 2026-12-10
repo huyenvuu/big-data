@@ -1,0 +1,13 @@
+# One control plane and two workers, each a container. cluster.sh fills in SHARED_DIR.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: aero
+nodes:
+  - role: control-plane
+    extraMounts: &shared
+      - hostPath: "SHARED_DIR"
+        containerPath: /shared
+  - role: worker
+    extraMounts: *shared
+  - role: worker
+    extraMounts: *shared

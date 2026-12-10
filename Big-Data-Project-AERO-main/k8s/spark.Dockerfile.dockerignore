@@ -1,0 +1,11 @@
+# Only the code goes into the image; never .env or credentials
+*
+!aviation_stack/*.py
+!aviation_stack/us_airports.csv
+!batch/*.py
+!benchmarks/*.py
+!mapreduce/*.py
+!serving/*.py
+!streaming/*.py
+!us_bearu_monthly/app/**
+**/__pycache__

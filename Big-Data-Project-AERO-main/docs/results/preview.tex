@@ -1,0 +1,21 @@
+% Builds the results chapter on its own, to check it before copying it into the report.
+% Run from this folder: pdflatex preview.tex (twice, for the references)
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,booktabs,graphicx,tabularx}
+\usepackage[hidelinks]{hyperref}
+% keeps each figure and table inside the subsection that discusses it
+\usepackage[section]{placeins}
+\setcounter{topnumber}{4}
+\setcounter{bottomnumber}{4}
+\setcounter{totalnumber}{6}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.75}
+
+\begin{document}
+\setcounter{section}{3}
+\input{results_chapter.tex}
+\end{document}

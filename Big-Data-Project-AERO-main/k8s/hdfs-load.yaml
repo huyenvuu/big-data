@@ -1,0 +1,49 @@
+# Copies the master dataset from a worker's disk into HDFS. Run by k8s/hdfs.sh.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hdfs-load
+  namespace: aero
+spec:
+  backoffLimit: 1
+  template:
+    spec:
+      restartPolicy: Never
+      enableServiceLinks: false
+      affinity:
+        nodeAffinity: # cluster.sh copies the dataset to the workers only
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - {key: node-role.kubernetes.io/control-plane, operator: DoesNotExist}
+      containers:
+        - name: load
+          image: apache/hadoop:3.3.6
+          imagePullPolicy: Never
+          command: ["bash", "-ec"]
+          args:
+            - |
+              hdfs dfsadmin -safemode wait
+              # Spark runs as another user: it may write checkpoints and work files, not the history
+              hdfs dfs -mkdir -p /history /checkpoints /work
+              hdfs dfs -chmod 777 /checkpoints /work
+              if hdfs dfs -test -e /history/_LOADED; then
+                echo "The history is already in HDFS"
+              else
+                started=$(date +%s)
+                hdfs dfs -put -f -t 4 /data/history/flights /data/history/manifest /history/
+                echo "Copied in $(($(date +%s) - started)) s"
+                hdfs dfs -touchz /history/_LOADED
+              fi
+              hdfs dfs -count -h /history/flights
+          env:
+            - {name: HADOOP_CLIENT_OPTS, value: "-Xmx256m"}
+          volumeMounts:
+            - {name: data, mountPath: /data, readOnly: true}
+            - {name: conf, mountPath: /opt/hadoop/etc/hadoop/core-site.xml, subPath: core-site.xml}
+            - {name: conf, mountPath: /opt/hadoop/etc/hadoop/hdfs-site.xml, subPath: hdfs-site.xml}
+      volumes:
+        - name: data
+          hostPath: {path: /data}
+        - name: conf
+          configMap: {name: hadoop-conf}

@@ -1,0 +1,29 @@
+start,end,name,source,detected
+1993-03-12,1993-03-15,Storm of the Century (East Coast),https://www.weather.gov/jan/superstorm_march_1993,True
+1996-01-07,1996-01-10,Blizzard of 1996 (East Coast),https://www.cpc.ncep.noaa.gov/products/assessments/assess_96/winter.html,True
+1999-01-02,1999-01-05,January 1999 Midwest blizzard,https://cimss.ssec.wisc.edu/satellite-blog/archives/20363,True
+1999-09-15,1999-09-17,Hurricane Floyd,https://www.nhc.noaa.gov/data/tcr/AL081999_Floyd.pdf,True
+2001-09-11,2001-09-16,September 11 attacks and airspace shutdown,https://www.fox26houston.com/news/faa-9-11-closing-us-airspace-first-time-history,True
+2003-02-15,2003-02-18,Presidents' Day blizzard,https://ncei.noaa.gov/sotc/snow/200302,True
+2003-08-14,2003-08-15,Northeast blackout,https://www.pbs.org/newshour/politics/politics-july-dec03-power_08-15,False
+2005-08-28,2005-08-30,Hurricane Katrina,https://www.aviationpros.com/home/news/10432414/katrina-forces-more-flight-cancellations,True
+2010-02-05,2010-02-11,February 2010 Mid-Atlantic blizzards,https://www.bts.gov/archive/publications/special_reports_and_issue_briefs/special_report/2010_07/feb10,True
+2010-12-26,2010-12-28,December 2010 Northeast blizzard,https://www.columbian.com/news/2010/dec/27/flights-resume-at-ny-airports-following-blizzard/,True
+2011-02-01,2011-02-03,Groundhog Day blizzard,https://www.weather.gov/lot/2011blizzard,True
+2011-08-27,2011-08-29,Hurricane Irene,https://www.npr.org/sections/thetwo-way/2011/08/27/139995251/more-than-9-000-flights-cancelled-due-to-irene,True
+2012-10-28,2012-10-31,Hurricane Sandy,https://www.washingtontimes.com/news/2012/oct/30/travelers-sandys-aggravation-spans-globe/,True
+2014-01-02,2014-01-07,January 2014 polar vortex,https://www.aljazeera.com/news/2014/1/7/thousands-of-us-flights-cancelled-due-to-cold,True
+2014-09-26,2014-09-28,Chicago air traffic control centre fire,https://www.npr.org/sections/thetwo-way/2014/09/26/351737896/fire-grounds-hundreds-of-flights-at-chicago-airports,True
+2016-01-22,2016-01-24,January 2016 blizzard,https://origin-west-www-wpc.woc.noaa.gov/storm_summaries/event_reviews/2016/Historic_EasternUS_WinterStorm_Jan2016.pdf,True
+2016-08-08,2016-08-09,Delta power outage,https://www.npr.org/sections/thetwo-way/2016/08/09/489308894/delta-air-lines-cancels-nearly-300-additional-flights,True
+2017-08-26,2017-08-31,Hurricane Harvey,https://www.aviationpros.com/airports/news/12363993/flights-houston-still-closed-harvey-cancellations-near-9400,True
+2017-09-09,2017-09-12,Hurricane Irma,https://abc7news.com/post/irma-forces-thousands-of-flights-to-be-canceled/2398502/,True
+2020-03-15,2020-05-15,COVID-19 demand collapse,https://www.bts.gov/data-spotlight/april-operated-flights-hit-record-lows,True
+2021-02-13,2021-02-18,February 2021 Texas winter storm,https://www.cnbc.com/2021/02/16/texas-winter-storm-prompts-hundreds-of-flight-cancellations.html,True
+2022-09-28,2022-09-30,Hurricane Ian,https://aiaa.org/2022/09/30/as-ian-moves-up-east-coast-airport-closures-and-flight-cancellations-continue/,True
+2022-12-22,2022-12-29,Winter Storm Elliott and Southwest meltdown,https://www.cbsnews.com/news/southwest-airlines-federal-investigation-holiday-debacle-stranded-millions/,True
+2023-01-11,2023-01-11,FAA NOTAM system outage,https://www.faa.gov/newsroom/faa-notam-statement,True
+2024-01-12,2024-01-16,January 2024 winter storms,https://fortune.com/2024/01/16/winter-storm-weather-warnings-flights-canceled/,True
+2024-07-19,2024-07-23,CrowdStrike IT outage,https://www.npr.org/2024/07/23/nx-s1-5049792/deltas-airlines-delays-and-cancelations-prompt-dot-investigation,True
+2024-09-26,2024-09-27,Hurricane Helene,https://cbsnews.com/amp/miami/news/hurricane-helene-florida-airport-closures-flight-cancellations-delays,True
+2024-10-09,2024-10-10,Hurricane Milton,https://cbsnews.com/newyork/news/hurricane-milton-flight-cancellations-delays-florida-airports,True

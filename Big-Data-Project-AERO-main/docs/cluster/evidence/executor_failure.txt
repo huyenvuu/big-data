@@ -1,0 +1,9 @@
+Executors before deleting pod/aero-window-stats-b0c4cca23efb2656-exec-1:
+NAME                                        READY   STATUS    RESTARTS   AGE   IP            NODE           NOMINATED NODE   READINESS GATES
+aero-window-stats-b0c4cca23efb2656-exec-1   1/1     Running   0          44s   10.244.1.27   aero-worker2   <none>           <none>
+aero-window-stats-b0c4cca23efb2656-exec-2   1/1     Running   0          44s   10.244.2.29   aero-worker    <none>           <none>
+
+Executors 20 s later:
+NAME                                        READY   STATUS    RESTARTS   AGE   IP            NODE           NOMINATED NODE   READINESS GATES
+aero-window-stats-b0c4cca23efb2656-exec-2   1/1     Running   0          65s   10.244.2.29   aero-worker    <none>           <none>
+aero-window-stats-b0c4cca23efb2656-exec-3   1/1     Running   0          20s   10.244.1.28   aero-worker2   <none>           <none>

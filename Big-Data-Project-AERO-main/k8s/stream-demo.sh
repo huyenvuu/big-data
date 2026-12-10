@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# The speed layer on the cluster: replay historical flights into Kafka, compute the windowed
+# statistics with Spark, and check them against a batch computation of the same flights.
+#
+#   bash k8s/stream-demo.sh                      one week around the July 2024 IT outage
+#   KILL_EXECUTOR=1 bash k8s/stream-demo.sh      also delete an executor while it works
+#   START=2024-01-12 END=2024-01-16 bash k8s/stream-demo.sh
+#   HDFS=1 bash k8s/stream-demo.sh               history and checkpoint in HDFS (k8s/hdfs.sh up)
+#   KILL_BROKER=1 bash k8s/stream-demo.sh        kill a Kafka broker while the replay is sending
+#   CASSANDRA=1 bash k8s/stream-demo.sh          serve the results from Cassandra too (k8s/cassandra.sh up)
+#
+# Alerts need the batch views: run k8s/benchmark.sh, or serving/local_serving.py on the cluster, first.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export MSYS_NO_PATHCONV=1
+KUBECTL=(kubectl --context kind-aero -n aero)
+START="${START:-2024-07-15}" END="${END:-2024-07-21}"
+BOOTSTRAP="$(printf 'kafka-%s.kafka.aero.svc.cluster.local:9092,' 0 1 2)"
+BOOTSTRAP="${BOOTSTRAP%,}"
+TOPIC=aviation.replay
+MASTER=/data/history
+checkpoint=()
+if [ -n "${HDFS:-}" ]; then
+  hdfs=hdfs://namenode-0.namenode.aero.svc.cluster.local:8020
+  MASTER="$hdfs/history"
+  checkpoint=(--checkpoint "$hdfs/checkpoints/stream")
+fi
+store=()
+if [ -n "${CASSANDRA:-}" ]; then
+  store=(--cassandra cassandra.aero.svc.cluster.local)
+fi
+# Small executors leave room for Kafka, HDFS and Cassandra on one machine
+MEMORY="--conf spark.executor.memory=${EXECUTOR_MEMORY:-768m}"
+topics() { "${KUBECTL[@]}" exec kafka-0 -- /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 "$@"; }
+
+stage() { # where the run stands, shown by the dashboard
+  "${KUBECTL[@]}" exec deploy/spark-client -- \
+    sh -c "echo '{\"stage\": \"$1\", \"time\": $(date +%s)}' >>/shared/stream/status.jsonl"
+}
+
+"${KUBECTL[@]}" rollout status statefulset kafka --timeout=180s >/dev/null
+"${KUBECTL[@]}" exec deploy/spark-client -- sh -c 'rm -rf /shared/stream && mkdir -p /shared/stream'
+stage topic
+# shellcheck disable=SC2154 # code is set inside the trap
+trap 'code=$?; [ "$code" -eq 0 ] || stage failed || true' EXIT
+if [ -n "${HDFS:-}" ]; then # the topic starts empty, so the checkpoint must too
+  "${KUBECTL[@]}" exec deploy/hdfs-client -- hdfs dfs -rm -r -f -skipTrash /checkpoints/stream >/dev/null
+fi
+if [ -n "${CASSANDRA:-}" ]; then # what an earlier run stored must not pass for this one
+  for table in airport_windows airline_windows alerts; do
+    "${KUBECTL[@]}" exec cassandra-0 -- cqlsh --request-timeout=60 -e "TRUNCATE aero.$table"
+  done
+fi
+topics --delete --if-exists --topic "$TOPIC" >/dev/null
+sleep 5
+topics --create --topic "$TOPIC" --partitions 3 --replication-factor 3 --config min.insync.replicas=2 >/dev/null
+
+replay() {
+  "${KUBECTL[@]}" exec deploy/spark-client -- python3 -m streaming.replay --master "$MASTER" \
+    --bootstrap "$BOOTSTRAP" --start "$START" --end "$END" --duplicate-fraction 0.02 \
+    --progress /shared/stream/replay.json "$@"
+}
+messages_sent() {
+  "${KUBECTL[@]}" exec deploy/spark-client -- \
+    sh -c 'sed -n "s/.*\"sent\": \([0-9]*\).*/\1/p" /shared/stream/replay.json 2>/dev/null' 2>/dev/null || true
+}
+
+stage replay
+if [ -n "${KILL_BROKER:-}" ]; then
+  replay --rate "${RATE:-3000}" & # slow enough for the failure to happen in the middle
+  running=$!
+  until sent="$(messages_sent)" && [ "${sent:-0}" -ge 40000 ]; do
+    kill -0 "$running" 2>/dev/null || { echo "The replay ended before a broker could be killed" >&2; exit 1; }
+    sleep 1
+  done
+  healthy="$(topics --describe --topic "$TOPIC")"
+  "${KUBECTL[@]}" delete pod kafka-2 --force --grace-period=0 >/dev/null 2>&1
+  stage broker_killed
+  degraded=""
+  for _ in $(seq 30); do # until the controller has noticed and moved the leaders
+    state="$(topics --describe --topic "$TOPIC" 2>/dev/null)" || state=""
+    if [ -n "$state" ] && ! grep -qE 'Isr: [0-9],[0-9],[0-9]' <<<"$state"; then
+      degraded="$state"
+      break
+    fi
+    sleep 1
+  done
+  wait "$running"
+  "${KUBECTL[@]}" rollout status statefulset kafka --timeout=180s >/dev/null
+  for _ in $(seq 60); do # until every copy is in sync again
+    [ -z "$(topics --describe --topic "$TOPIC" --under-replicated-partitions)" ] && break
+    sleep 2
+  done
+  recovered="$(topics --describe --topic "$TOPIC")"
+  held="$("${KUBECTL[@]}" exec kafka-0 -- /opt/kafka/bin/kafka-get-offsets.sh \
+    --bootstrap-server localhost:9092 --topic "$TOPIC" | awk -F: '{n += $3} END {print n}')"
+  sent="$(messages_sent)"
+  printf 'Before:\n%s\n\nBroker kafka-2 killed:\n%s\n\nAfter it came back:\n%s\n\nSent: %s messages and 1 end marker. In the topic: %s\n' \
+    "$healthy" "${degraded:-(the replicas never dropped out)}" "$recovered" "$sent" "$held" |
+    "${KUBECTL[@]}" exec -i deploy/spark-client -- tee /shared/stream/broker_failure.txt
+else
+  replay
+fi
+
+baseline=()
+if "${KUBECTL[@]}" exec deploy/spark-client -- test -d /shared/serving/batch_route; then
+  baseline=(--baseline /shared/serving/batch_route)
+fi
+job() {
+  SPARK_CONF="$MEMORY" bash k8s/submit.sh stream 2 streaming/window_stats.py --bootstrap "$BOOTSTRAP" --topic "$TOPIC" \
+    --output /shared/stream --available-now --max-offsets 10000 "${baseline[@]}" "${checkpoint[@]}" "${store[@]}"
+}
+
+stage stream
+if [ -n "${KILL_EXECUTOR:-}" ]; then
+  job &
+  running=$!
+  written() { "${KUBECTL[@]}" exec deploy/spark-client -- sh -c 'ls /shared/stream/airport_windows 2>/dev/null | wc -l'; }
+  until [ "$(written)" -ge 4 ]; do
+    kill -0 "$running" 2>/dev/null || { echo "The job ended before an executor could be deleted" >&2; exit 1; }
+    sleep 2
+  done
+  before="$("${KUBECTL[@]}" get pods -l spark-role=executor -o wide)"
+  victim="$("${KUBECTL[@]}" get pods -l spark-role=executor -o name | head -1)"
+  "${KUBECTL[@]}" delete "$victim" --wait=false
+  stage executor_deleted
+  sleep 20
+  after="$("${KUBECTL[@]}" get pods -l spark-role=executor -o wide)"
+  wait "$running"
+  printf 'Executors before deleting %s:\n%s\n\nExecutors 20 s later:\n%s\n' "$victim" "$before" "$after" |
+    "${KUBECTL[@]}" exec -i deploy/spark-client -- tee /shared/stream/executor_failure.txt
+else
+  job
+fi
+
+stage verify
+SPARK_CONF="$MEMORY --conf spark.driver.memoryOverhead=1g" bash k8s/submit.sh stream-verify 2 streaming/verify.py \
+  --master "$MASTER" --start "$START" --end "$END" --output /shared/stream "${store[@]}"
+stage "done"
+"${KUBECTL[@]}" exec deploy/spark-client -- cat /shared/stream/verification.json

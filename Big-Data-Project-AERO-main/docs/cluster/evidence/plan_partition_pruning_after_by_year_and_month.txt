@@ -1,0 +1,42 @@
+== Physical Plan ==
+AdaptiveSparkPlan (6)
++- HashAggregate (5)
+   +- Exchange (4)
+      +- HashAggregate (3)
+         +- Project (2)
+            +- Scan parquet  (1)
+
+
+(1) Scan parquet 
+Output [4]: [Origin#2764, DepDel15#2770, Year#2784, Month#2785]
+Batched: true
+Location: InMemoryFileIndex [file:/shared/bench/layout_partitioned]
+PartitionFilters: [isnotnull(Year#2784), isnotnull(Month#2785), (Year#2784 = 2024), (Month#2785 = 7)]
+ReadSchema: struct<Origin:string,DepDel15:double>
+
+(2) Project
+Output [2]: [Origin#2764, DepDel15#2770]
+Input [4]: [Origin#2764, DepDel15#2770, Year#2784, Month#2785]
+
+(3) HashAggregate
+Input [2]: [Origin#2764, DepDel15#2770]
+Keys [1]: [Origin#2764]
+Functions [2]: [partial_count(1), partial_avg(DepDel15#2770)]
+Aggregate Attributes [3]: [count#2850L, sum#2851, count#2852L]
+Results [4]: [Origin#2764, count#2853L, sum#2854, count#2855L]
+
+(4) Exchange
+Input [4]: [Origin#2764, count#2853L, sum#2854, count#2855L]
+Arguments: hashpartitioning(Origin#2764, 200), ENSURE_REQUIREMENTS, [plan_id=1099]
+
+(5) HashAggregate
+Input [4]: [Origin#2764, count#2853L, sum#2854, count#2855L]
+Keys [1]: [Origin#2764]
+Functions [2]: [count(1), avg(DepDel15#2770)]
+Aggregate Attributes [2]: [count(1)#2843L, avg(DepDel15#2770)#2845]
+Results [3]: [Origin#2764, count(1)#2843L AS flights#2844L, avg(DepDel15#2770)#2845 AS delay_rate#2846]
+
+(6) AdaptiveSparkPlan
+Output [3]: [Origin#2764, flights#2844L, delay_rate#2846]
+Arguments: isFinalPlan=false
+
