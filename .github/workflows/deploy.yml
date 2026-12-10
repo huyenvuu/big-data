@@ -1,9 +1,17 @@
 name: Deploy to Cloud Run
 
 # The Google Cloud deployment is manual: the project runs on a local cluster, so a push
-# to main must not need cloud credentials. Run it from the Actions tab when wanted.
+# to main must not need cloud credentials. Run it from the Actions tab and choose what to deploy.
+# (A "skip-deployment" commit message used to stop it; a run started by hand has no commit message,
+# so the choice below replaces that check.)
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: What to deploy
+        type: choice
+        default: all
+        options: [all, api, speed-vm, dashboard-image]
 
 env:
   PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
@@ -18,14 +26,13 @@ env:
 
 jobs:
   tests:
-    if: ${{ !contains(github.event.head_commit.message, 'skip-deployment') }}
     uses: ./.github/workflows/tests.yml
 
   cloud-run-deploy:
     needs: tests
     runs-on: ubuntu-latest
 
-    if: ${{ !contains(github.event.head_commit.message, 'skip-deployment') }}
+    if: ${{ inputs.target == 'all' || inputs.target == 'api' }}
 
     steps:
       # 1. Checkout code
@@ -52,7 +59,7 @@ jobs:
       # 4. Set image URL
       - name: Set image URL
         id: image_url
-        run: echo "url=${{ env.REGISTRY_REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.REPO_NAME }}/${{ env.IMAGE_NAME }}:${{ github.sha }}" >> $GITHUB_OUTPUT
+        run: echo "url=${{ env.REGISTRY_REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.REPO_NAME }}/${{ env.IMAGE_NAME }}:${{ github.sha }}" >> "$GITHUB_OUTPUT"
 
       # 5. Build and Push Docker Image
       - name: Build and Push Container
@@ -73,13 +80,44 @@ jobs:
             GCP_PROJECT_ID=${{ secrets.GCP_PROJECT_ID }}
             GCS_BUCKET=${{ vars.GCS_BUCKET || format('{0}-aero-data', secrets.GCP_PROJECT_ID) }}
 
+  # The dashboard image goes to the registry only. It reads result folders that exist on the
+  # local cluster, so there is nothing for a Cloud Run service to show yet.
+  dashboard-image:
+    needs: tests
+    runs-on: ubuntu-latest
+
+    if: ${{ inputs.target == 'all' || inputs.target == 'dashboard-image' }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          token_format: 'access_token'
+
+      - name: Login to Artifact Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY_REGION }}-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.auth.outputs.access_token }}
+
+      - name: Build and push the dashboard image
+        env:
+          IMAGE: ${{ env.REGISTRY_REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/${{ env.REPO_NAME }}/aero-dashboard
+        run: |
+          docker build -f dashboard/dockerfile -t "$IMAGE:${{ github.sha }}" -t "$IMAGE:latest" .
+          docker push --all-tags "$IMAGE"
+
   vm-instance-deploy:
     needs: tests
     runs-on: ubuntu-latest
 
-
-    if: ${{ !contains(github.event.head_commit.message, 'skip-deployment') }}
-
+    if: ${{ inputs.target == 'all' || inputs.target == 'speed-vm' }}
 
     permissions:
       contents: 'read'
