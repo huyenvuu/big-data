@@ -24,6 +24,7 @@ def folders(tmp_path, monkeypatch):
         (tmp_path / name).mkdir()
         monkeypatch.setenv(variable, str(tmp_path / name))
     monkeypatch.delenv("AERO_CASSANDRA", raising=False)
+    monkeypatch.delenv("AERO_KIBANA_URL", raising=False)
     return tmp_path
 
 
@@ -76,6 +77,40 @@ def scored(folder, flights, arrival=None):
     frame = pd.DataFrame(rows)
     frame["arrival_delay_minutes"] = frame["arrival_delay_minutes"].astype("Int64")
     frame.to_parquet(batch / "part-0.parquet", index=False)
+
+
+def live_flights(folder, flights):
+    """The serving views the Live tab reads: batch_daily and serving_live_flights."""
+    serving = folder / "serving"
+    days = pd.DataFrame({
+        "flight_date": pd.date_range("2024-07-01", "2024-07-31").date, "flights": 1000, "cancelled": 10, "diverted": 2,
+        "departures": 990, "dep_delayed15": 200, "avg_dep_delay_minutes": 12.0, "cancelled_carrier": 4,
+        "cancelled_weather": 3, "cancelled_nas": 2, "cancelled_security": 1,
+    })
+    days.to_parquet(serving / "batch_daily", index=False)
+    rows = [{
+        "flight_date": dt.date(2024, 8, 2), "flight_status": "cancelled" if i % 10 == 0 else "landed",
+        "airline_iata": "DL" if i % 2 else "AA", "flight_iata": f"DL{i}", "origin": "ATL", "dest": "JFK",
+        "scheduled_departure": "2024-08-02T08:00:00+00:00", "departure_delay_minutes": None if i % 10 == 0 else (i % 4) * 10,
+        "arrival_delay_minutes": None, "departed": 0 if i % 10 == 0 else 1, "route_flights": 5000,
+        "route_dep_delay15_rate": 0.2, "route_cancel_rate": 0.02, "route_avg_dep_delay_minutes": 11.0,
+        "minutes_above_route_average": 0.0, "ingested_at": pd.Timestamp("2024-08-02 09:00"),
+    } for i in range(flights)]
+    pd.DataFrame(rows).to_parquet(serving / "serving_live_flights", index=False)
+
+
+def stream_windows(folder):
+    """streaming.window_stats output: one micro-batch of airport and airline windows, and its progress."""
+    start = pd.Timestamp("2024-07-19 08:00", tz="UTC")
+    counts = {"window_start": start, "window_end": start + pd.Timedelta(hours=1), "flights": 12, "cancelled": 2,
+              "departures": 10, "delayed15": 5, "delay15_rate": 0.5, "cancel_rate": 1 / 6}
+    for name, key, value in (("airport_windows", "origin", "ATL"), ("airline_windows", "airline", "DL")):
+        batch = folder / "stream" / name / "batch_id=00000000"
+        batch.mkdir(parents=True)
+        pd.DataFrame([{**counts, key: value}]).to_parquet(batch / "part-0.parquet", index=False)
+    progress = {"query": "airport_windows", "input_rows": 12, "rows_per_second": 100.0, "state_rows": 3,
+                "dropped_late": 0, "dropped_duplicates": 0}
+    (folder / "stream" / "progress.jsonl").write_text(json.dumps(progress) + "\n", encoding="utf-8")
 
 
 def chart_titles(app):
@@ -136,6 +171,13 @@ def test_faults_injected_on_purpose_are_reported(folders):
     notes = texts(run().info)
     assert "Kafka broker was killed on purpose" in notes
     assert "executor was deleted on purpose" in notes
+
+
+def test_the_scoring_step_shows_only_in_a_run_that_scores(folders):
+    status(folders, "topic", "replay", "stream", "score", "verify", "done")
+    assert "Score delays" in " ".join(m.value for m in run().markdown)
+    status(folders, "topic", "replay", "stream", "verify", "done")
+    assert "Score delays" not in " ".join(m.value for m in run().markdown)
 
 
 def test_progress_follows_the_messages_the_job_has_read(folders):
@@ -207,6 +249,42 @@ def test_known_arrivals_are_compared_with_the_predictions(folders):
     caught = next(m for m in app.metric if m.label == "Late flights that were flagged")
     assert late.value == "87.5%"
     assert caught.value == "100.0%"
+
+
+def test_the_kibana_link_is_shown_when_configured(folders, monkeypatch):
+    monkeypatch.setenv("AERO_KIBANA_URL", "http://kibana.example:5601")
+    app = run()
+    assert "http://kibana.example:5601" in " ".join(m.value for m in app.markdown)
+
+
+def test_no_kibana_link_without_the_setting(folders):
+    assert "Kibana" not in " ".join(m.value for m in run().markdown)
+
+
+def test_the_speed_layer_is_compared_with_the_usual_rate_of_its_routes(folders):
+    live_flights(folders, 60)
+    app = run()
+    assert not app.exception
+    assert "Orange: what the speed layer saw" in texts(app.caption)
+    app.radio(key="compare_by").set_value("Airline").run()
+    assert not app.exception
+    assert "airlines with 30+ flights" in texts(app.caption)
+
+
+def test_too_few_live_flights_are_not_compared(folders):
+    live_flights(folders, 10)
+    app = run()
+    assert not app.exception
+    assert "Not enough flights per airport yet" in texts(app.caption)
+
+
+def test_the_stream_tab_charts_flights_per_hour_and_airlines(folders):
+    stream_windows(folders)
+    app = run()
+    assert not app.exception
+    titles = chart_titles(app)
+    assert "ATL: flights per hour" in titles
+    assert "Departed 15+ min late, 15 busiest airlines (%)" in titles
 
 
 def test_scored_flights_are_charted_by_probability(folders):

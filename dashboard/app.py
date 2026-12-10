@@ -7,6 +7,7 @@ Folders are given by environment variables:
   AERO_MODEL      output of ml.delay_prediction, with the exported model in portable/
   AERO_STREAM     output of streaming.window_stats, and of ml.score_stream in predictions/
   AERO_CASSANDRA  host:port of the Cassandra that streaming.window_stats --cassandra writes to (optional)
+  AERO_KIBANA_URL address of the Kibana that shows the same stream (optional)
 
 Run: streamlit run dashboard/app.py
 """
@@ -32,6 +33,7 @@ ANOMALY = os.environ.get("AERO_ANOMALY", "ml/output/anomaly")
 MODEL = os.environ.get("AERO_MODEL", "ml/output/delay_model")
 STREAM = os.environ.get("AERO_STREAM", "output/stream")
 CASSANDRA = os.environ.get("AERO_CASSANDRA")
+KIBANA = os.environ.get("AERO_KIBANA_URL")
 
 # Colour-vision-safe categorical order; a series keeps its colour everywhere
 BLUE, ORANGE, AQUA, YELLOW, MAGENTA = "#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac"
@@ -106,6 +108,55 @@ def section(title):
     st.markdown(f'<div class="section">{title}</div>', unsafe_allow_html=True)
 
 
+def layer_comparison(live):
+    """The speed layer's rates next to what the batch layer says is usual for the same routes."""
+    section("Speed layer against the batch layer, by airport or airline")
+    by = st.radio("Compare by", ["Airport", "Airline"], horizontal=True, key="compare_by")
+    key = {"Airport": "origin", "Airline": "airline_iata"}[by]
+    # Only flights on routes with a batch history, so both layers describe the same flights
+    known = live[live["route_flights"].notna()].assign(
+        delayed=lambda t: (t["departure_delay_minutes"] >= 15).astype(int),
+        cancelled=lambda t: (t["flight_status"] == "cancelled").astype(int),
+    )
+    departed = known[known["departed"] == 1]
+    measures = (
+        (departed, "delayed", "route_dep_delay15_rate", "Departed 15+ min late (%)", "departures"),
+        (known, "cancelled", "route_cancel_rate", "Cancelled (%)", "flights"),
+    )
+    charts = []
+    for flights, observed, usual, title, counted in measures:
+        grouped = flights.groupby(key).agg(n=(observed, "size"), speed=(observed, "mean"), batch=(usual, "mean"))
+        grouped = grouped[grouped["n"] >= MIN_SAMPLE].nlargest(12, "n").reset_index()
+        if grouped.empty:
+            continue
+        long = grouped.melt([key, "n"], ["speed", "batch"], "layer", "rate")
+        long["percent"] = 100 * long["rate"]
+        charts.append(
+            alt.Chart(long, title=title)
+            .mark_bar(cornerRadiusEnd=3)
+            .encode(
+                y=alt.Y(f"{key}:N", sort=list(grouped[key]), title=None, axis=alt.Axis(labelOverlap=False)),
+                yOffset=alt.YOffset("layer:N", sort=["speed", "batch"]),
+                x=alt.X("percent:Q", title="%"),
+                color=alt.Color("layer:N", scale=LAYERS, title="Layer"),
+                tooltip=[f"{key}:N", "layer:N", alt.Tooltip("percent:Q", format=".1f"),
+                         alt.Tooltip("n:Q", title=counted)],
+            )
+            .properties(height=max(160, 34 * len(grouped)))
+        )
+    if not charts:
+        st.caption(f"Not enough flights per {by.lower()} yet: a rate is shown from {MIN_SAMPLE} flights on.")
+        return
+    st.caption(
+        f"Orange: what the speed layer saw, over all its days. Blue: the usual rate of the same routes in the batch "
+        f"layer's last three years, averaged over the same flights. Only {by.lower()}s with {MIN_SAMPLE}+ flights."
+    )
+    if len(charts) == 2:
+        show(*charts)
+    else:
+        chart_card(charts[0], use_container_width=True)
+
+
 @st.fragment(run_every="30s")
 def live_tab():
     batch = view("batch_daily")
@@ -159,6 +210,7 @@ def live_tab():
                 "route_flights": st.column_config.NumberColumn("Route flights, 3 years", format="%d"),
             },
         )
+        layer_comparison(live)
 
     if serving is not None:
         serving["flight_date"] = pd.to_datetime(serving["flight_date"])
@@ -229,6 +281,7 @@ STEPS = {
     "topic": "Prepare Kafka topic",
     "replay": "Replay flights",
     "stream": "Compute windows",
+    "score": "Score delays",  # only in a run with SCORE=1
     "verify": "Check against batch",
 }
 
@@ -257,7 +310,7 @@ def run_status(progress):
     started = {e["stage"]: e["time"] for e in events}
     current = [e["stage"] for e in events if e["stage"] in (*STEPS, "done", "failed")][-1]
     now = int(time.time())
-    names = list(STEPS)
+    names = [s for s in STEPS if s != "score" or s in started]
     for i, (column, key) in enumerate(zip(st.columns(len(names)), names)):
         end = next((started[s] for s in names[i + 1:] + ["done"] if s in started), None)
         if key not in started:
@@ -355,6 +408,28 @@ def served_windows(airport):
 
 
 @st.fragment(run_every="3s")
+def airline_delays():
+    windows = stream_frame("airline_windows")
+    if windows is None:
+        return
+    # The windows overlap, so a flight is in three of them; that leaves each airline's rate as it is
+    totals = windows[windows["airline"] != "ZZZ"].groupby("airline")[["departures", "delayed15"]].sum()
+    busiest = totals[totals["departures"] > 0].nlargest(15, "departures")
+    data = busiest.assign(percent=100 * busiest["delayed15"] / busiest["departures"]).reset_index()
+    section("Airlines in the stream")
+    chart_card(
+        alt.Chart(data, title="Departed 15+ min late, 15 busiest airlines (%)")
+        .mark_bar(color=BLUE, cornerRadiusEnd=3)
+        .encode(
+            x=alt.X("percent:Q", title="%"),
+            y=alt.Y("airline:N", sort="-x", title=None),
+            tooltip=["airline:N", alt.Tooltip("percent:Q", format=".1f")],
+        )
+        .properties(height=340),
+        use_container_width=True,
+    )
+
+
 def stream_tab():
     progress = progress_frame()
     running = run_status(progress)
@@ -381,6 +456,20 @@ def stream_tab():
     airport = st.selectbox("Airport", busiest, index=busiest.index(picked) if picked in busiest else 0)
     st.session_state["picked_airport"] = airport
     chosen = windows[windows["origin"] == airport].sort_values("window_start")
+    volume = chosen.rename(columns={"departures": "Departed", "cancelled": "Cancelled"}).melt(
+        id_vars="window_start", value_vars=["Departed", "Cancelled"], var_name="outcome", value_name="count")
+    chart_card(
+        alt.Chart(volume, title=f"{airport}: flights per hour")
+        .mark_bar()
+        .encode(
+            x=alt.X("window_start:T", title=None),
+            y=alt.Y("count:Q", title="Flights", stack="zero"),
+            color=alt.Color("outcome:N", title=None, scale=alt.Scale(domain=["Departed", "Cancelled"], range=[BLUE, ORANGE])),
+            tooltip=["window_start:T", "outcome:N", "count:Q"],
+        )
+        .properties(height=220),
+        use_container_width=True,
+    )
     for column, title in (("delay15_rate", "Departed 15+ min late (%)"), ("cancel_rate", "Cancelled (%)")):
         data = chosen.assign(percent=100 * chosen[column])
         chart_card(
@@ -423,6 +512,8 @@ def stream_tab():
                 "usual_cancel_rate": st.column_config.NumberColumn("Usually (%)", format="%.1f"),
             },
         )
+
+    airline_delays()
 
     section("Micro-batches")
     shown = batches.assign(number=range(1, len(batches) + 1))
@@ -825,6 +916,7 @@ div[data-testid="stVerticalBlockBorderWrapper"]:has(> div > div[data-testid="stV
 .top {display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;}
 .brand {font-size: 1.35rem; font-weight: 700; letter-spacing: .3px;}
 .brand span {color: #64748b; font-weight: 400; font-size: .95rem; margin-left: 10px;}
+a.pill {text-decoration: none; color: #257de0;}
 .pill {border: 1px solid #e3e8f0; background: #ffffff; border-radius: 20px; padding: 4px 12px; font-size: .78rem; color: #475569;
     margin-left: 8px;}
 .kpi .label {color: #64748b; font-size: .74rem; text-transform: uppercase; letter-spacing: .8px;}
@@ -1024,9 +1116,10 @@ def overview_tab(days):
 st.set_page_config(page_title="AERO", layout="wide")
 st.markdown(STYLE, unsafe_allow_html=True)
 days = daily_batch()
+kibana = f'<a class="pill" href="{KIBANA}" target="_blank">Kibana ↗</a>' if KIBANA else ""
 st.markdown(
     '<div class="top"><div class="brand">AERO<span>US domestic air traffic · operations analytics</span></div>'
-    '<div><span class="pill">Lambda architecture</span><span class="pill">Spark · Kafka · Cassandra</span></div></div>',
+    f'<div><span class="pill">Lambda architecture</span><span class="pill">Spark · Kafka · Cassandra</span>{kibana}</div></div>',
     unsafe_allow_html=True,
 )
 overview, live, stream, history, anomalies, model = st.tabs(["Overview", "Live", "Stream", "History", "Abnormal days", "Delay prediction"])
