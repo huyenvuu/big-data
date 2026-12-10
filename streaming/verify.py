@@ -16,7 +16,7 @@ from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
 from aviation_stack.flight_schema import load_us_airports, parse_events
-from streaming import window_stats
+from streaming import es_sink, window_stats
 from streaming.replay import MARKER, read_events
 
 COUNTS = ["flights", "cancelled", "departures", "delayed15"]
@@ -57,6 +57,7 @@ def main():
     parser.add_argument("--end", type=dt.date.fromisoformat)
     parser.add_argument("--output", required=True, help="--output of streaming.window_stats")
     parser.add_argument("--cassandra", help="Cassandra host to check as well")
+    parser.add_argument("--elasticsearch", help="host:port of the Elasticsearch to check as well")
     args = parser.parse_args()
 
     builder = (
@@ -86,6 +87,14 @@ def main():
         result["cassandra"] = {
             "airport_windows": compare(airports, stored("airport_windows")),
             "airline_windows": compare(airlines, stored("airline_windows"), group="airline"),
+        }
+    if args.elasticsearch:
+        def searched(name):
+            return es_sink.from_elasticsearch(spark, es_sink.WINDOW_INDEX[name], args.elasticsearch)
+
+        result["elasticsearch"] = {
+            "airport_windows": compare(airports, searched("airport_windows")),
+            "airline_windows": compare(airlines, searched("airline_windows"), group="airline"),
         }
 
     dropped = 0

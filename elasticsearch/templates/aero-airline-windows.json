@@ -1,0 +1,23 @@
+{
+  "index_patterns": ["aero-airline-windows"],
+  "priority": 100,
+  "template": {
+    "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+    "mappings": {
+      "dynamic": "strict",
+      "properties": {
+        "airline": {"type": "keyword"},
+        "window_start": {"type": "date"},
+        "window_end": {"type": "date"},
+        "flights": {"type": "long"},
+        "cancelled": {"type": "long"},
+        "departures": {"type": "long"},
+        "delayed15": {"type": "long"},
+        "avg_delay_minutes": {"type": "double"},
+        "max_delay_minutes": {"type": "integer"},
+        "delay15_rate": {"type": "double"},
+        "cancel_rate": {"type": "double"}
+      }
+    }
+  }
+}

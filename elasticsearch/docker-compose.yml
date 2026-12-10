@@ -1,0 +1,46 @@
+# Elasticsearch and Kibana on one machine, for the speed layer's results.
+#   docker compose -f elasticsearch/docker-compose.yml up -d
+#   bash elasticsearch/setup.sh            index templates, Kibana settings and dashboard
+# Security is off: this is for a local demonstration only.
+name: aero-elk
+
+services:
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.19.25
+    container_name: aero-elasticsearch
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      # Docker Desktop's VM keeps vm.max_map_count low; reading files without mmap needs no change to it
+      node.store.allow_mmap: "false"
+      ES_JAVA_OPTS: -Xms1g -Xmx1g
+    ports:
+      - "9200:9200"
+    mem_limit: 2g
+    volumes:
+      - data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health?wait_for_status=yellow"]
+      interval: 5s
+      retries: 30
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.19.25
+    container_name: aero-kibana
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      NODE_OPTIONS: --max-old-space-size=800
+      SERVER_PUBLICBASEURL: http://localhost:5601
+      # No pop-ups over the dashboard: usage collection and the warning about security being off
+      TELEMETRY_OPTIN: "false"
+      TELEMETRY_ALLOWCHANGINGOPTINSTATUS: "false"
+      XPACK_SECURITY_SHOWINSECURECLUSTERWARNING: "false"
+    ports:
+      - "5601:5601"
+    mem_limit: 1536m
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+
+volumes:
+  data:

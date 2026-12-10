@@ -15,6 +15,8 @@ ADD --chmod=644 ${MAVEN}/org/apache/kafka/kafka-clients/3.4.1/kafka-clients-3.4.
 ADD --chmod=644 ${MAVEN}/org/apache/commons/commons-pool2/2.11.1/commons-pool2-2.11.1.jar /opt/spark/jars/
 # Spark's Cassandra source, with its driver inside
 ADD --chmod=644 ${MAVEN}/com/datastax/spark/spark-cassandra-connector-assembly_2.12/3.5.1/spark-cassandra-connector-assembly_2.12-3.5.1.jar /opt/spark/jars/
+# Spark's Elasticsearch source and sink, for Kibana
+ADD --chmod=644 ${MAVEN}/org/elasticsearch/elasticsearch-spark-30_2.12/8.19.25/elasticsearch-spark-30_2.12-8.19.25.jar /opt/spark/jars/
 
 COPY aviation_stack /opt/aero/aviation_stack
 COPY batch /opt/aero/batch
