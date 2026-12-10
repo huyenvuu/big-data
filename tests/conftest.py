@@ -1,7 +1,12 @@
 import os
 import sys
+import time
 
 import pytest
+
+# PySpark turns timestamps into Python datetimes in the machine's time zone; the tests expect UTC
+os.environ["TZ"] = "UTC"
+time.tzset()
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(ROOT, "tests", "fixtures")
