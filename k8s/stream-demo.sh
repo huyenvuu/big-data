@@ -8,6 +8,8 @@
 #   HDFS=1 bash k8s/stream-demo.sh               history and checkpoint in HDFS (k8s/hdfs.sh up)
 #   KILL_BROKER=1 bash k8s/stream-demo.sh        kill a Kafka broker while the replay is sending
 #   CASSANDRA=1 bash k8s/stream-demo.sh          serve the results from Cassandra too (k8s/cassandra.sh up)
+#   ELASTIC=1 bash k8s/stream-demo.sh            index the results in Elasticsearch for Kibana (k8s/mode.sh elk)
+#   SCORE=1 bash k8s/stream-demo.sh              also score each flight with the delay model in /shared/delay_model
 #
 # Alerts need the batch views: run k8s/benchmark.sh, or serving/local_serving.py on the cluster, first.
 set -euo pipefail
@@ -20,15 +22,22 @@ BOOTSTRAP="${BOOTSTRAP%,}"
 TOPIC=aviation.replay
 MASTER=/data/history
 checkpoint=()
+score_checkpoint=(--checkpoint /shared/stream/checkpoint/score)
 if [ -n "${HDFS:-}" ]; then
   hdfs=hdfs://namenode-0.namenode.aero.svc.cluster.local:8020
   MASTER="$hdfs/history"
   checkpoint=(--checkpoint "$hdfs/checkpoints/stream")
+  score_checkpoint=(--checkpoint "$hdfs/checkpoints/score")
 fi
 store=()
 if [ -n "${CASSANDRA:-}" ]; then
   store=(--cassandra cassandra.aero.svc.cluster.local)
 fi
+search=()
+if [ -n "${ELASTIC:-}" ]; then
+  search=(--elasticsearch elasticsearch.aero.svc.cluster.local:9200)
+fi
+INDICES=aero-airport-windows,aero-airline-windows,aero-alerts,aero-delay-predictions
 # Small executors leave room for Kafka, HDFS and Cassandra on one machine
 MEMORY="--conf spark.executor.memory=${EXECUTOR_MEMORY:-768m}"
 topics() { "${KUBECTL[@]}" exec kafka-0 -- /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 "$@"; }
@@ -44,7 +53,12 @@ stage topic
 # shellcheck disable=SC2154 # code is set inside the trap
 trap 'code=$?; [ "$code" -eq 0 ] || stage failed || true' EXIT
 if [ -n "${HDFS:-}" ]; then # the topic starts empty, so the checkpoint must too
-  "${KUBECTL[@]}" exec deploy/hdfs-client -- hdfs dfs -rm -r -f -skipTrash /checkpoints/stream >/dev/null
+  "${KUBECTL[@]}" exec deploy/hdfs-client -- hdfs dfs -rm -r -f -skipTrash /checkpoints/stream /checkpoints/score >/dev/null
+fi
+if [ -n "${ELASTIC:-}" ]; then # as for Cassandra: an earlier run's documents must not pass for this one's
+  "${KUBECTL[@]}" exec elasticsearch-0 -- curl -sS -f -X POST -H 'Content-Type: application/json' \
+    "http://localhost:9200/$INDICES/_delete_by_query?refresh=true&ignore_unavailable=true&conflicts=proceed" \
+    -d '{"query": {"match_all": {}}}' >/dev/null
 fi
 if [ -n "${CASSANDRA:-}" ]; then # what an earlier run stored must not pass for this one
   for table in airport_windows airline_windows alerts; do
@@ -108,7 +122,8 @@ if "${KUBECTL[@]}" exec deploy/spark-client -- test -d /shared/serving/batch_rou
 fi
 job() {
   SPARK_CONF="$MEMORY" bash k8s/submit.sh stream 2 streaming/window_stats.py --bootstrap "$BOOTSTRAP" --topic "$TOPIC" \
-    --output /shared/stream --available-now --max-offsets 10000 "${baseline[@]}" "${checkpoint[@]}" "${store[@]}"
+    --output /shared/stream --available-now --max-offsets 10000 "${baseline[@]}" "${checkpoint[@]}" "${store[@]}" \
+    "${search[@]}"
 }
 
 stage stream
@@ -133,8 +148,19 @@ else
   job
 fi
 
+if [ -n "${SCORE:-}" ]; then # a second job over the same messages: the delay probability of each flight
+  stage score
+  "${KUBECTL[@]}" exec deploy/spark-client -- test -d /shared/delay_model || {
+    echo "No model in /shared/delay_model: train ml/delay_prediction.py with --output <shared folder>/delay_model" >&2
+    exit 1
+  }
+  SPARK_CONF="$MEMORY" bash k8s/submit.sh score 2 ml/score_stream.py --bootstrap "$BOOTSTRAP" --topic "$TOPIC" \
+    --model /shared/delay_model --output /shared/stream --available-now --max-offsets 10000 \
+    "${score_checkpoint[@]}" "${search[@]}"
+fi
+
 stage verify
 SPARK_CONF="$MEMORY --conf spark.driver.memoryOverhead=1g" bash k8s/submit.sh stream-verify 2 streaming/verify.py \
-  --master "$MASTER" --start "$START" --end "$END" --output /shared/stream "${store[@]}"
+  --master "$MASTER" --start "$START" --end "$END" --output /shared/stream "${store[@]}" "${search[@]}"
 stage "done"
 "${KUBECTL[@]}" exec deploy/spark-client -- cat /shared/stream/verification.json

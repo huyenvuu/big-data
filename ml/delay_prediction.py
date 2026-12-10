@@ -6,13 +6,20 @@ own outcome (or anything later) never reaches its features.
 
 Split by time: train on 2021-2022, choose on 2023, report on 2024.
 
+Besides the Spark model (<output>/model), the logistic regression is exported to <output>/portable
+(see ml/portable.py), with lookup tables from the latest three complete years, so it can score a
+flight without Spark. <output>/portable/by_year/<Y> holds the same tables for scoring flights of
+year Y from the three years before it, as the training did; ml.score_stream picks one per flight.
+
 Usage: python -m ml.delay_prediction --master /out/history --output /out/delay_model
 """
 
 import argparse
+import hashlib
 import json
 import logging
 import os
+import tempfile
 import time
 
 from pyspark import StorageLevel
@@ -50,11 +57,20 @@ NUMERIC = ["Distance", "CRSElapsedTime", "origin_hour_departures", "dest_hour_ar
 FEATURES = CALENDAR + NUMERIC + list(HISTORY_KEYS)
 
 
-def prepare(flights):
-    """Return completed flights with the schedule features."""
-    flights = flights.withColumn("dep_hour", (F.col("CRSDepTime") / 100).cast("int") % 24).withColumn(
+def with_hours(flights):
+    return flights.withColumn("dep_hour", (F.col("CRSDepTime") / 100).cast("int") % 24).withColumn(
         "arr_hour", (F.col("CRSArrTime") / 100).cast("int") % 24
     )
+
+
+def history_rate(overall, name):
+    """Delay rate of a group, pulled towards the overall rate when the group is small."""
+    return ((F.sum("label") + SMOOTHING * overall) / (F.count("*") + SMOOTHING)).alias(name)
+
+
+def prepare(flights):
+    """Return completed flights with the schedule features."""
+    flights = with_hours(flights)
     # How busy the schedule is. Counted before cancellations are removed: it is the plan.
     departures = flights.groupBy("FlightDate", "Origin", "dep_hour").agg(
         F.count("*").alias("origin_hour_departures")
@@ -74,11 +90,93 @@ def with_history(completed, year):
     overall = history.agg(F.avg("label")).first()[0]
     target = completed.filter(F.col("Year") == year)
     for name, keys in HISTORY_KEYS.items():
-        rates = history.groupBy(*keys).agg(
-            ((F.sum("label") + SMOOTHING * overall) / (F.count("*") + SMOOTHING)).alias(name)
-        )
+        rates = history.groupBy(*keys).agg(history_rate(overall, name))
         target = target.join(rates, keys, "left").fillna(overall, subset=[name])
     return target.select("Year", "label", *FEATURES).fillna(0, subset=NUMERIC)
+
+
+def full_years(flights):
+    """Calendar years with all twelve months in the master dataset."""
+    counted = flights.groupBy("Year").agg(F.countDistinct("Month").alias("months")).filter("months = 12")
+    return sorted(r["Year"] for r in counted.collect())
+
+
+def lookup_tables(flights, completed, years):
+    """What ml.portable needs besides the coefficients, from the flights of the given years.
+
+    Returns (overall delay rate, {file name in the portable folder: pandas frame}).
+    """
+    first, last = years
+    history = completed.filter(F.col("Year").between(first, last))
+    overall = history.agg(F.avg("label")).first()[0]
+    tables = {}
+    for name, keys in HISTORY_KEYS.items():
+        tables[f"history/{name}.csv"] = (
+            history.groupBy(*keys).agg(history_rate(overall, name)).withColumnRenamed(name, "rate").toPandas()
+        )
+    # The plan, cancellations included, as prepare() counts how busy an hour is
+    plan = with_hours(flights).filter(F.col("Year").between(first, last))
+    tables["routes.csv"] = plan.groupBy("Origin", "Dest").agg(
+        F.avg("Distance").alias("Distance"), F.avg("CRSElapsedTime").alias("CRSElapsedTime")
+    ).toPandas()
+    # On a day the hour is used at all, as in training every flight counts its own hour
+    tables["origin_hour.csv"] = plan.groupBy("Origin", "dep_hour").agg(
+        (F.count("*") / F.countDistinct("FlightDate")).alias("departures")
+    ).toPandas()
+    tables["dest_hour.csv"] = plan.groupBy("Dest", "arr_hour").agg(
+        (F.count("*") / F.countDistinct("FlightDate")).alias("arrivals")
+    ).toPandas()
+    return overall, tables
+
+
+def portable_spec(model):
+    """Intercept and coefficients of a fitted logistic_pipeline(), keyed by input as ml.portable reads them."""
+    encoder, numeric, scaler, assembler, regression = model.stages
+    assert assembler.getInputCols() == list(encoder.getOutputCols()) + [scaler.getOutputCol()]
+    coefficients = regression.coefficients.toArray()
+    spec = {"intercept": float(regression.intercept), "categorical": {}, "numeric": {}}
+    offset = 0
+    keep, drop_last = encoder.getHandleInvalid() == "keep", encoder.getDropLast()
+    for column, size in zip(encoder.getInputCols(), encoder.categorySizes):
+        # Value i has slot i. With handleInvalid=keep an extra last slot is for unseen values, and
+        # dropLast drops the last slot: an unseen value then has no coefficient, as in ml.portable
+        width = size + int(keep) - int(drop_last)
+        spec["categorical"][column] = {str(i): float(coefficients[offset + i]) for i in range(min(width, size))}
+        offset += width
+    std = scaler.std.toArray()
+    for i, column in enumerate(numeric.getInputCols()):
+        spec["numeric"][column] = {"coef": float(coefficients[offset + i]), "scale": float(std[i])}
+    assert offset + len(std) == len(coefficients)
+    return spec
+
+
+def write_portable(folder, spec, sets, about):
+    """Write the portable model. sets: {target year: (history years, overall rate, tables)}.
+
+    The folder's own tables are those of the latest target year; by_year/<Y> holds every set.
+    """
+    def write_tables(where, tables):
+        for name, frame in tables.items():
+            path = os.path.join(where, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            frame.to_csv(path, index=False)
+
+    for year, (years, overall, tables) in sets.items():
+        where = os.path.join(folder, "by_year", str(year))
+        write_tables(where, tables)
+        with open(os.path.join(where, "set.json"), "w", encoding="utf-8") as f:
+            json.dump({"target_year": year, "history_years": list(years), "overall_rate": overall}, f)
+    latest = max(sets)
+    years, overall, tables = sets[latest]
+    write_tables(folder, tables)
+    with open(os.path.join(folder, "model.json"), "w", encoding="utf-8") as f:
+        json.dump({**about, "target_year": latest, "history_years": list(years), "overall_rate": overall, **spec},
+                  f, indent=1)
+
+
+def version_of(spec):
+    digest = hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:8]
+    return f"{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{digest}"
 
 
 def logistic_pipeline():
@@ -187,10 +285,13 @@ def main():
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("ERROR")
-    spark.sparkContext.setCheckpointDir(os.path.join("/tmp", "aero-delay-checkpoints"))
+    # TMPDIR moves it: on some systems /tmp is a small memory-backed file system
+    spark.sparkContext.setCheckpointDir(os.path.join(tempfile.gettempdir(), "aero-delay-checkpoints"))
 
     first = min(TRAIN_YEARS) - HISTORY_YEARS
-    flights = spark.read.parquet(os.path.join(args.master, "flights")).filter(F.col("Year").between(first, TEST_YEAR))
+    # Years after TEST_YEAR only feed the portable tables; with_history() reads its own years
+    flights = spark.read.parquet(os.path.join(args.master, "flights")).filter(F.col("Year") >= first)
+    complete = set(full_years(flights))
     completed = prepare(flights).persist(StorageLevel.DISK_ONLY)
 
     # Features are written to disk once, so training does not repeat the joins
@@ -200,6 +301,13 @@ def main():
         if not os.path.exists(os.path.join(path, "_SUCCESS")):
             logger.info("Building features for %d", year)
             with_history(completed, year).write.mode("overwrite").parquet(path)
+    # Lookup tables to score flights of the test year onwards, each from the three complete years before it
+    lookup_sets = {}
+    for year in range(TEST_YEAR, max(complete) + 2):
+        years = (year - HISTORY_YEARS, year - 1)
+        if all(y in complete for y in range(years[0], years[1] + 1)):
+            logger.info("Lookup tables for %d from %d-%d", year, *years)
+            lookup_sets[year] = (years, *lookup_tables(flights, completed, years))
     completed.unpersist()
 
     def load(*years):
@@ -252,6 +360,23 @@ def main():
     test_thresholds.to_csv(os.path.join(args.output, "thresholds_test.csv"), index=False)
     calibration_table(test_scored).to_csv(os.path.join(args.output, "calibration_test.csv"), index=False)
 
+    # The portable model is always the logistic regression, which ml.portable can score without Spark
+    portable = "Logistic regression"
+    spec = portable_spec(models[portable])
+    version = version_of(spec)
+    if best == portable:
+        portable_threshold = chosen
+    else:
+        table = pd.DataFrame(threshold_table(scorers[portable](valid)))
+        portable_threshold = float(table.loc[table["f1"].idxmax(), "threshold"])
+    write_portable(
+        os.path.join(args.output, "portable"),
+        spec,
+        lookup_sets,
+        {"model": portable, "best_model": best, "version": version, "threshold": portable_threshold,
+         "train_years": TRAIN_YEARS},
+    )
+
     with open(os.path.join(args.output, "run_info.json"), "w", encoding="utf-8") as f:
         json.dump(
             {
@@ -263,6 +388,9 @@ def main():
                 "history_years": HISTORY_YEARS,
                 "best_model": best,
                 "threshold": chosen,
+                "version": version,
+                "portable_model": portable,
+                "portable_target_years": sorted(lookup_sets),
             },
             f,
             indent=2,

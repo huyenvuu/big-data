@@ -21,6 +21,7 @@ ADD --chmod=644 ${MAVEN}/org/elasticsearch/elasticsearch-spark-30_2.12/8.19.25/e
 COPY aviation_stack /opt/aero/aviation_stack
 COPY batch /opt/aero/batch
 COPY benchmarks /opt/aero/benchmarks
+COPY ml /opt/aero/ml
 COPY serving /opt/aero/serving
 COPY streaming /opt/aero/streaming
 COPY us_bearu_monthly/app /opt/aero/us_bearu_monthly/app
