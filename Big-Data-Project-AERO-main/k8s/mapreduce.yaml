@@ -18,7 +18,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: mapreduce
-          image: apache/hadoop:3.3.6
+          image: aero-hadoop:3.3.6 # apache/hadoop:3.3.6 + Python 3 (k8s/hadoop-python.Dockerfile)
           imagePullPolicy: Never
           command: ["bash", "-ec"]
           args:

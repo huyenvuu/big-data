@@ -35,6 +35,10 @@ echo "== Input of the MapReduce job"
 hdfs dfs -count -h /mr/input/flights_csv
 
 echo "== MapReduce"
+# The official Hadoop image has no Python 3: build one that has it, once, and give it to the cluster
+docker image inspect aero-hadoop:3.3.6 >/dev/null 2>&1 ||
+  docker build -t aero-hadoop:3.3.6 - <k8s/hadoop-python.Dockerfile
+"${KIND:-kind}" load docker-image aero-hadoop:3.3.6 --name aero
 "${KUBECTL[@]}" create configmap mr-scripts --from-file=mapreduce/mapper.py --from-file=mapreduce/reducer.py \
   --dry-run=client -o yaml | "${KUBECTL[@]}" apply -f - >/dev/null
 "${KUBECTL[@]}" delete job mapreduce --ignore-not-found --wait >/dev/null

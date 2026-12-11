@@ -8,8 +8,6 @@ Usage:
 
 import argparse
 import logging
-import os
-import shutil
 import time
 
 from pyspark.sql import SparkSession
@@ -26,8 +24,6 @@ def build(spark, name, output):
     staging = final + ".tmp"
     spark.sql(serving_layer.render(name, tables)).coalesce(1).write.mode("overwrite").parquet(staging)
     # Swap folders so a reader never sees a half-written view
-    # shutil.rmtree(final, ignore_errors=True)
-    # os.replace(staging, final)
     fs.replace_dir(spark, staging, final)
     spark.read.parquet(final).createOrReplaceTempView(name)
     logger.info("%s: %d rows", name, spark.table(name).count())
@@ -72,7 +68,7 @@ def main():
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("ERROR")
-    fs.makedirs(spark, args.output, exist_ok=True)
+    fs.makedirs(spark, args.output)
 
     if args.speed_only:
         load_batch(spark, args.output)
