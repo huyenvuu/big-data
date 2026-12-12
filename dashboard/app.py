@@ -110,7 +110,7 @@ def section(title):
 
 def layer_comparison(live):
     """The speed layer's rates next to what the batch layer says is usual for the same routes."""
-    section("Speed layer against the batch layer, by airport or airline")
+    section("Live flights compared with usual")
     by = st.radio("Compare by", ["Airport", "Airline"], horizontal=True, key="compare_by")
     key = {"Airport": "origin", "Airline": "airline_iata"}[by]
     # Only flights on routes with a batch history, so both layers describe the same flights
@@ -138,18 +138,18 @@ def layer_comparison(live):
                 y=alt.Y(f"{key}:N", sort=list(grouped[key]), title=None, axis=alt.Axis(labelOverlap=False)),
                 yOffset=alt.YOffset("layer:N", sort=["speed", "batch"]),
                 x=alt.X("percent:Q", title="%"),
-                color=alt.Color("layer:N", scale=LAYERS, title="Layer"),
+                color=alt.Color("layer:N", scale=LAYERS, title="Source"),
                 tooltip=[f"{key}:N", "layer:N", alt.Tooltip("percent:Q", format=".1f"),
                          alt.Tooltip("n:Q", title=counted)],
             )
             .properties(height=max(160, 34 * len(grouped)))
         )
     if not charts:
-        st.caption(f"Not enough flights per {by.lower()} yet: a rate is shown from {MIN_SAMPLE} flights on.")
+        st.caption(f"Not enough flights per {by.lower()} yet (need {MIN_SAMPLE}).")
         return
     st.caption(
-        f"Orange: what the speed layer saw, over all its days. Blue: the usual rate of the same routes in the batch "
-        f"layer's last three years, averaged over the same flights. Only {by.lower()}s with {MIN_SAMPLE}+ flights."
+        f"Orange: live flights. Blue: usual rate on the same routes (last 3 years). "
+        f"Only {by.lower()}s with {MIN_SAMPLE}+ flights."
     )
     if len(charts) == 2:
         show(*charts)
@@ -163,29 +163,28 @@ def live_tab():
     serving = view("serving_daily")
     live = view("serving_live_flights")
     if batch is None:
-        st.info("No serving layer yet. Run serving.local_serving first.")
+        st.info("No data yet. Run: bash run_local.sh batch")
         return
     watermark = pd.to_datetime(batch["flight_date"]).max()
-    st.caption(f"Batch layer covers flights through **{watermark:%d %b %Y}**. Later days come from the speed layer.")
+    st.caption(f"Official data up to **{watermark:%d %b %Y}**. Later days come from the live feed.")
 
     if live is None or live.empty:
-        st.info("The speed layer has no US domestic flights yet.")
+        st.info("No live flights yet. They need an AviationStack key.")
     else:
         live["flight_date"] = pd.to_datetime(live["flight_date"])
         day = st.selectbox("Flight date", sorted(live["flight_date"].dt.date.unique(), reverse=True))
         today = live[live["flight_date"].dt.date == day]
         departed = today[today["departed"] == 1]
         a, b, c, d = st.columns(4)
-        a.metric("Flights seen by the API", f"{len(today):,}")
+        a.metric("Live flights", f"{len(today):,}")
         b.metric("Departed", f"{len(departed):,}")
         c.metric(
-            "Departed 15+ min late",
+            "Left 15+ min late",
             f"{100 * (departed['departure_delay_minutes'] >= 15).mean():.1f}%" if len(departed) else "n/a",
         )
         d.metric("Cancelled", f"{(today['flight_status'] == 'cancelled').sum():,}")
         st.caption(
-            "The API returns a sample of flights, so read these as rates of the sample, not national totals. "
-            "A flight that is still scheduled can already carry a reported delay."
+            "A sample from the live feed, not every US flight."
         )
 
         table = today.sort_values("departure_delay_minutes", ascending=False, na_position="last")[
@@ -203,11 +202,11 @@ def live_tab():
                 "origin": "From",
                 "dest": "To",
                 "flight_status": "Status",
-                "scheduled_departure": "Scheduled departure (as reported)",
-                "departure_delay_minutes": st.column_config.NumberColumn("Reported departure delay (min)", format="%d"),
-                "route_avg_dep_delay_minutes": st.column_config.NumberColumn("Route average (min)", format="%.1f"),
-                "route_dep_delay15_rate": st.column_config.NumberColumn("Route delayed 15+ (%)", format="%.1f"),
-                "route_flights": st.column_config.NumberColumn("Route flights, 3 years", format="%d"),
+                "scheduled_departure": "Scheduled departure",
+                "departure_delay_minutes": st.column_config.NumberColumn("Delay now (min)", format="%d"),
+                "route_avg_dep_delay_minutes": st.column_config.NumberColumn("Usual delay on route (min)", format="%.1f"),
+                "route_dep_delay15_rate": st.column_config.NumberColumn("Route usually late (%)", format="%.1f"),
+                "route_flights": st.column_config.NumberColumn("Route flights (3 years)", format="%d"),
             },
         )
         layer_comparison(live)
@@ -219,10 +218,9 @@ def live_tab():
             recent["departures"] >= MIN_SAMPLE
         )
         recent["Cancelled (%)"] = (100 * recent["cancelled"] / recent["flights"]).where(recent["flights"] >= MIN_SAMPLE)
-        section("Unified view: last 90 batch days, then the speed layer")
+        section("Last 90 days of history, then live")
         st.caption(
-            f"A gap between the layers means BTS has not published those months and the speed layer was not running. "
-            f"A rate is drawn only for days with at least {MIN_SAMPLE} flights behind it."
+            f"A gap means months not published yet. Days under {MIN_SAMPLE} flights are hidden."
         )
         # one date range for both charts, so a layer without a point on one of them still keeps its place
         first, last = recent["flight_date"].min(), recent["flight_date"].max() + pd.Timedelta(days=1)
@@ -234,7 +232,7 @@ def live_tab():
                 .encode(
                     x=alt.X("flight_date:T", title=None, scale=alt.Scale(domain=span)),
                     y=alt.Y(f"{column}:Q", title="%"),
-                    color=alt.Color("layer:N", scale=LAYERS, title="Layer"),
+                    color=alt.Color("layer:N", scale=LAYERS, title="Source"),
                     tooltip=["flight_date:T", "layer:N", f"{base}:Q", alt.Tooltip(f"{column}:Q", format=".1f")],
                 )
                 .properties(height=220),
@@ -278,11 +276,11 @@ def progress_frame():
 
 # The steps of k8s/stream-demo.sh, under the names it writes to status.jsonl
 STEPS = {
-    "topic": "Prepare Kafka topic",
-    "replay": "Replay flights",
-    "stream": "Compute windows",
-    "score": "Score delays",  # only in a run with SCORE=1
-    "verify": "Check against batch",
+    "topic": "Prepare Kafka",
+    "replay": "Send flights",
+    "stream": "Count per hour",
+    "score": "Predict delays",  # only in a run with SCORE=1
+    "verify": "Check results",
 }
 
 
@@ -348,12 +346,12 @@ def run_status(progress):
             airline = checked["airline_windows"]
             different = checked["windows_that_differ"] + airline["windows_that_differ"]
             (st.success if different == 0 else st.error)(
-                f"Run finished in {took} s. Compared with batch: {checked['windows_that_differ']:,} of "
+                f"Done in {took} s. Check against batch: {checked['windows_that_differ']:,} of "
                 f"{checked['windows']:,} airport windows and {airline['windows_that_differ']:,} of "
                 f"{airline['windows']:,} airline windows differ."
             )
         else:
-            st.success(f"Run finished in {took} s.")
+            st.success(f"Done in {took} s.")
     tests = []
     if "broker_killed" in started:
         tests.append(
@@ -384,7 +382,7 @@ def cassandra_session(address):
 
 def served_windows(airport):
     """The latest windows of one airport, read from its partition in the serving store."""
-    section("Serving store")
+    section("Read from Cassandra")
     try:
         session = cassandra_session(CASSANDRA)
         started = time.monotonic()
@@ -415,13 +413,13 @@ def airline_delays():
     totals = windows[windows["airline"] != "ZZZ"].groupby("airline")[["departures", "delayed15"]].sum()
     busiest = totals[totals["departures"] > 0].nlargest(15, "departures")
     data = busiest.assign(percent=100 * busiest["delayed15"] / busiest["departures"]).reset_index()
-    section("Airlines in the stream")
+    section("By airline")
     chart_card(
-        alt.Chart(data, title="Departed 15+ min late, 15 busiest airlines (%)")
+        alt.Chart(data, title="Flights leaving 15+ min late, 15 busiest airlines (%)")
         .mark_bar(color=BLUE, cornerRadiusEnd=3)
         .encode(
             x=alt.X("percent:Q", title="%"),
-            y=alt.Y("airline:N", sort="-x", title=None),
+            y=alt.Y("airline:N", sort="-x", title=None, axis=alt.Axis(labelOverlap=False)),
             tooltip=["airline:N", alt.Tooltip("percent:Q", format=".1f")],
         )
         .properties(height=340),
@@ -436,19 +434,19 @@ def stream_tab():
     windows = stream_frame("airport_windows")
     if windows is None or progress is None:
         if running:
-            st.caption("The charts appear when the first windows close.")
+            st.caption("Charts appear after the first hour is counted.")
         else:
-            st.info("No streaming results yet. Replay flights and run streaming.window_stats first.")
+            st.info("No streaming results yet. Run: bash run_local.sh stream")
         return
     windows = windows[windows["origin"] != "ZZZ"].copy()
     windows["window_start"] = pd.to_datetime(windows["window_start"], utc=True).dt.tz_localize(None)
     batches = progress[(progress["query"] == "airport_windows") & (progress["input_rows"] > 0)]
     a, b, c, d = st.columns(4)
-    a.metric("Messages read", f"{batches['input_rows'].sum():,}")
-    b.metric("Departures in closed windows", f"{windows['flights'].sum():,}")
-    c.metric("Dropped as too late", f"{progress.loc[progress['query'] == 'airport_windows', 'dropped_late'].sum():,}")
-    d.metric("Repeated messages removed", f"{progress.loc[progress['query'] == 'airport_windows', 'dropped_duplicates'].sum():,}")
-    st.caption("One-hour windows by the departure airport's local clock. A window appears once the watermark passes its end.")
+    a.metric("Messages from Kafka", f"{batches['input_rows'].sum():,}")
+    b.metric("Flights counted", f"{windows['flights'].sum():,}")
+    c.metric("Late messages dropped", f"{progress.loc[progress['query'] == 'airport_windows', 'dropped_late'].sum():,}")
+    d.metric("Duplicates removed", f"{progress.loc[progress['query'] == 'airport_windows', 'dropped_duplicates'].sum():,}")
+    st.caption("Flights replayed from history, counted per hour in airport local time.")
 
     busiest = windows.groupby("origin")["flights"].sum().sort_values(ascending=False).head(30).index.tolist()
     # The list changes while a run goes on; keep the airport that was picked
@@ -470,7 +468,7 @@ def stream_tab():
         .properties(height=220),
         use_container_width=True,
     )
-    for column, title in (("delay15_rate", "Departed 15+ min late (%)"), ("cancel_rate", "Cancelled (%)")):
+    for column, title in (("delay15_rate", "flights leaving 15+ min late (%)"), ("cancel_rate", "cancelled flights (%)")):
         data = chosen.assign(percent=100 * chosen[column])
         chart_card(
             alt.Chart(data, title=f"{airport}: {title}")
@@ -488,7 +486,7 @@ def stream_tab():
         served_windows(airport)
 
     found = stream_frame("alerts")
-    section("Alerts: airport hours far above the airport's usual level")
+    section("Alerts: much worse than usual")
     if found is None:
         st.caption("No alerts. They need the job to be started with --baseline.")
     else:
@@ -503,24 +501,25 @@ def stream_tab():
             hide_index=True,
             use_container_width=True,
             column_config={
-                "window_start": st.column_config.DatetimeColumn("Hour from", format="YYYY-MM-DD HH:mm"),
+                "window_start": st.column_config.DatetimeColumn("Hour", format="YYYY-MM-DD HH:mm"),
                 "origin": "Airport",
                 "flights": "Flights",
-                "delay15_rate": st.column_config.NumberColumn("Delayed 15+ (%)", format="%.0f"),
-                "usual_delay15_rate": st.column_config.NumberColumn("Usually (%)", format="%.0f"),
+                "delay15_rate": st.column_config.NumberColumn("Late (%)", format="%.0f"),
+                "usual_delay15_rate": st.column_config.NumberColumn("Usually late (%)", format="%.0f"),
                 "cancel_rate": st.column_config.NumberColumn("Cancelled (%)", format="%.0f"),
-                "usual_cancel_rate": st.column_config.NumberColumn("Usually (%)", format="%.1f"),
+                "usual_cancel_rate": st.column_config.NumberColumn("Usually cancelled (%)", format="%.1f"),
             },
         )
 
     airline_delays()
 
-    section("Micro-batches")
-    shown = batches.assign(number=range(1, len(batches) + 1))
-    show(
-        line(shown, "number", "rows_per_second", "Rows processed per second", "Rows/s"),
-        line(shown, "number", "state_rows", "Rows held in state", "Rows"),
-    )
+    if len(batches) > 1:  # one micro-batch would be a single dot
+        section("Spark processing speed")
+        shown = batches.assign(number=range(1, len(batches) + 1))
+        show(
+            line(shown, "number", "rows_per_second", "Messages processed per second", "Messages/s"),
+            line(shown, "number", "state_rows", "Rows Spark keeps in memory", "Rows"),
+        )
 
 
 def history_tab():
@@ -529,7 +528,7 @@ def history_tab():
         st.info("No analysis results yet. Run analytics.run_local first.")
         return
     low, high = int(years["Year"].min()), int(years["Year"].max())
-    start, end = st.slider("Years (applies to the tiles and the yearly charts)", low, high, (low, high))
+    start, end = st.slider("Years", low, high, (low, high))
     y = years[years["Year"].between(start, end)].copy()
     total, cancelled = y["total_flights"].sum(), y["cancelled_flights"].sum()
     departures = y["delayed_flights_15min"] / (y["delay_rate_15min"] / 100)
@@ -547,7 +546,7 @@ def history_tab():
         line(y, "Year", "avg_departure_delay", "Average departure delay", "Minutes", YELLOW),
     )
     show(
-        line(y, "Year", "delay_rate_15min", "Departures delayed 15+ minutes", "%", ORANGE),
+        line(y, "Year", "delay_rate_15min", "Flights leaving 15+ min late (%)", "%", ORANGE),
         line(y, "Year", "cancellation_rate", "Cancellation rate", "%", MAGENTA),
     )
 
@@ -555,7 +554,7 @@ def history_tab():
     if not causes.empty:
         causes["cause"] = causes["cause"].map(CAUSES)
         chart_card(
-            alt.Chart(causes, title="Delay minutes by cause, flights arriving 15+ minutes late (2004 on)")
+            alt.Chart(causes, title="What causes delays (share of delay minutes, 2004 on)")
             .mark_bar(stroke="white", strokeWidth=1)
             .encode(
                 x=alt.X("Year:O", title=None),
@@ -570,7 +569,7 @@ def history_tab():
             use_container_width=True,
         )
 
-    section("Cycles, all years")
+    section("By month, weekday and hour")
     cycle = st.radio("Group by", ["Month", "Day of week", "Departure hour"], horizontal=True)
     name, key = {"Month": ("monthly_trends.csv", "Month"), "Day of week": ("day_of_week.csv", "day_name"),
                  "Departure hour": ("departure_hour.csv", "departure_hour")}[cycle]
@@ -582,7 +581,7 @@ def history_tab():
     elif cycle == "Day of week":
         order = list(data["day_name"])
     show(
-        bars(data, key, "delay_rate_15min", "Departures delayed 15+ minutes", "%", order, ORANGE),
+        bars(data, key, "delay_rate_15min", "Flights leaving 15+ min late (%)", "%", order, ORANGE),
         bars(data, key, "cancellation_rate", "Cancellation rate", "%", order, MAGENTA),
     )
 
@@ -608,7 +607,7 @@ def anomaly_tab():
     flagged = csv(ANOMALY, "anomaly_days.csv")
     events = csv(ANOMALY, "anomaly_events.csv")
     if daily is None or events is None:
-        st.info("No anomaly results yet. Run ml.anomaly_days first.")
+        st.info("No results yet. Run: bash run_local.sh batch")
         return
     for frame in (daily, flagged):
         frame["flight_date"] = pd.to_datetime(frame["flight_date"])
@@ -625,11 +624,10 @@ def anomaly_tab():
         y="Cancelled (%):Q",
         tooltip=["flight_date:T", alt.Tooltip("Cancelled (%):Q", format=".1f"), alt.Tooltip("score:Q", format=".1f")],
     )
-    st.caption("Blue: daily cancellation rate. Orange: days flagged as abnormal against their seasonal baseline.")
+    st.caption("Blue: cancelled flights each day. Orange: unusual days for that season.")
     chart_card((base + dots).properties(height=270), use_container_width=True)
     st.caption(
-        "Reasons are the codes the airlines reported, available from June 2003. 'Known disruption' is matched "
-        "against a short hand-made list (ml/reference_events.csv), so an empty cell does not mean nothing happened."
+        "Reasons are reported by airlines (from 2003). 'Known event' comes from a short hand-made list."
     )
 
     events["start"] = pd.to_datetime(events["start"])
@@ -645,14 +643,14 @@ def anomaly_tab():
         column_config={
             "start": st.column_config.DateColumn("From"),
             "end": "To",
-            "excess_cancellations": st.column_config.NumberColumn("Excess cancellations", format="%d"),
-            "peak_cancel_rate": st.column_config.NumberColumn("Peak (%)", format="%.1f"),
-            "baseline_at_peak": st.column_config.NumberColumn("Normal (%)", format="%.1f"),
-            "main_reason": "Main recorded reason",
-            "top_airports": "Hardest hit airports (cancel rate)",
+            "excess_cancellations": st.column_config.NumberColumn("Extra cancellations", format="%d"),
+            "peak_cancel_rate": st.column_config.NumberColumn("Worst day (%)", format="%.1f"),
+            "baseline_at_peak": st.column_config.NumberColumn("Usual (%)", format="%.1f"),
+            "main_reason": "Main reason",
+            "top_airports": "Worst airports",
             "top_airline": "Airline",
-            "top_airline_share": st.column_config.NumberColumn("Share of cancellations (%)", format="%.0f"),
-            "reference_event": "Known disruption",
+            "top_airline_share": st.column_config.NumberColumn("Airline's share (%)", format="%.0f"),
+            "reference_event": "Known event",
         },
     )
 
@@ -664,11 +662,11 @@ def portable_model(folder, changed):
 
 
 def flight_form():
-    section("Predict one flight")
+    section("Try one flight · Logistic regression")
     folder = os.path.join(MODEL, "portable")
     spec = os.path.join(folder, "model.json")
     if not os.path.exists(spec):
-        st.info("No exported model yet. ml.delay_prediction writes it to portable/ next to its results.")
+        st.info("No exported model yet. Run: bash run_local.sh batch")
         return
     model = portable_model(folder, os.path.getmtime(spec))
     airlines = sorted(key[0] for key in model.history["airline_rate"])
@@ -690,13 +688,13 @@ def flight_form():
     p, usual, inputs = result["probability"], model.spec["overall_rate"], result["inputs"]
     first, second, third = st.columns(3)
     first.metric("Chance of arriving 15+ min late", f"{100 * p:.1f}%",
-                 f"{100 * (p - usual):+.1f} points against an average flight", delta_color="inverse")
+                 f"{100 * (p - usual):+.1f} points vs average", delta_color="inverse")
     second.metric("Average flight", f"{100 * usual:.1f}%")
-    third.metric("Flagged from", f"{100 * model.threshold:.0f}%")
+    third.metric("Warning from", f"{100 * model.threshold:.0f}%")
     if result["delayed"]:
-        st.warning(f"Flagged: at {100 * model.threshold:.0f}% or more the model expects this flight to be late.")
+        st.warning(f"Likely late ({100 * model.threshold:.0f}% or more).")
     else:
-        st.success(f"Not flagged: below the {100 * model.threshold:.0f}% the model flags from.")
+        st.success(f"Not likely late (below {100 * model.threshold:.0f}%).")
 
     hour, landing = leaves.hour, arrives.hour
     history = pd.DataFrame([
@@ -718,18 +716,17 @@ def flight_form():
     left, right = st.columns(2)
     with left:
         table_card(history, hide_index=True, use_container_width=True, column_config={
-            "group": "Arrived 15+ min late in the past",
+            "group": "Past late rate",
             "percent": st.column_config.NumberColumn("%", format="%.1f"),
         })
     with right:
         table_card(schedule, hide_index=True, use_container_width=True, column_config={
-            "input": "From the schedule",
+            "input": "Schedule",
             "value": st.column_config.NumberColumn("Value", format="%.0f"),
         })
     low, high = model.spec.get("history_years", ["?", "?"])
     st.caption(
-        f"{model.spec['model']}, version {model.spec.get('version', '?')}. History from {low} to {high}; "
-        f"a group without history counts as an average flight ({100 * usual:.1f}%). Weather is not an input."
+        f"Past rates from {low}–{high}. No history = average ({100 * usual:.1f}%). Weather is not used."
     )
 
 
@@ -751,11 +748,11 @@ def outcome_check(scored):
         return
     known["late"] = (known["arrival_delay_minutes"] >= 15).astype(int)
     flagged = known["predicted_delayed"] == 1
-    section("Predictions against what happened")
+    section("Prediction vs reality")
     a, b, c = st.columns(3)
-    a.metric("Arrived 15+ min late", f"{100 * known['late'].mean():.1f}%")
-    b.metric("Late among flagged flights", f"{100 * known.loc[flagged, 'late'].mean():.1f}%" if flagged.any() else "n/a")
-    c.metric("Late flights that were flagged",
+    a.metric("Actually late", f"{100 * known['late'].mean():.1f}%")
+    b.metric("Predicted late that were late", f"{100 * known.loc[flagged, 'late'].mean():.1f}%" if flagged.any() else "n/a")
+    c.metric("Late flights caught",
              f"{100 * flagged[known['late'] == 1].mean():.1f}%" if known["late"].any() else "n/a")
     known["bin"] = (known["delay_probability"] * 10).clip(upper=9).astype(int)
     bins = known.groupby("bin").agg(flights=("late", "size"), predicted=("delay_probability", "mean"), observed=("late", "mean"))
@@ -765,26 +762,65 @@ def outcome_check(scored):
         top = float(bins[["predicted", "observed"]].max().max())
         diagonal = alt.Chart(pd.DataFrame({"x": [0, top], "y": [0, top]})).mark_line(color="#c2c2c2").encode(x="x:Q", y="y:Q")
         points = alt.Chart(bins.reset_index()).mark_line(color=ORANGE, point=True).encode(
-            x=alt.X("predicted:Q", title="Predicted delay probability (%)"),
-            y=alt.Y("observed:Q", title="Arrived 15+ min late (%)"),
+            x=alt.X("predicted:Q", title="Predicted chance (%)"),
+            y=alt.Y("observed:Q", title="Actually late (%)"),
             tooltip=[alt.Tooltip("predicted:Q", format=".1f"), alt.Tooltip("observed:Q", format=".1f"), "flights:Q"],
         )
-        chart_card((diagonal + points).properties(height=250, title="Scored flights by predicted probability (grey: perfect)"),
+        chart_card((diagonal + points).properties(height=250, title="Predicted chance vs real late rate (grey = perfect)"),
                    use_container_width=True)
-    st.caption(f"{len(known):,} scored flights whose arrival delay is known; cancelled and diverted flights have none.")
+    st.caption(f"{len(known):,} flights. Cancelled and diverted ones are left out.")
+    if "schedule_probability" in known and known["schedule_probability"].notna().any():
+        models_compared(known)
+
+
+def auc(late, probability):
+    """ROC AUC from the ranks of the late flights."""
+    positives = late.sum()
+    negatives = len(late) - positives
+    if not positives or not negatives:
+        return None
+    return (probability.rank()[late == 1].sum() - positives * (positives + 1) / 2) / (positives * negatives)
+
+
+def models_compared(known):
+    rows = []
+    for name, probability, flag in (("Logistic regression", "schedule_probability", "schedule_flagged"),
+                                    ("LightGBM", "delay_probability", "predicted_delayed")):
+        flagged = known[flag] == 1
+        rows.append({
+            "model": name,
+            "auc": auc(known["late"], known[probability]),
+            "flagged": 100 * flagged.mean(),
+            "right": 100 * known.loc[flagged, "late"].mean() if flagged.any() else None,
+            "found": 100 * flagged[known["late"] == 1].mean() if known["late"].any() else None,
+        })
+    section("Logistic regression vs LightGBM, same flights")
+    table_card(
+        pd.DataFrame(rows),
+        hide_index=True,
+        use_container_width=True,
+        column_config={
+            "model": "Model",
+            "auc": st.column_config.NumberColumn("ROC AUC", format="%.3f"),
+            "flagged": st.column_config.NumberColumn("Predicted late (%)", format="%.1f"),
+            "right": st.column_config.NumberColumn("Right when saying late (%)", format="%.1f"),
+            "found": st.column_config.NumberColumn("Late flights caught (%)", format="%.1f"),
+        },
+    )
 
 
 @st.fragment(run_every="10s")
 def scored_flights():
-    section("Flights in the stream, scored as they arrive")
     scored = scored_frame()
+    name = "LightGBM" if scored is not None and "schedule_probability" in scored else "Logistic regression"
+    section("Replayed flights" if scored is None else f"Replayed flights · {name}")
     if scored is None:
-        st.info("No scored flights yet. Run ml.score_stream on the replayed flights.")
+        st.info("No scored flights yet. Run: bash run_local.sh stream")
         return
     a, b, c = st.columns(3)
     a.metric("Flights scored", f"{len(scored):,}")
-    b.metric("Flagged as likely late", f"{100 * scored['predicted_delayed'].mean():.1f}%")
-    c.metric("Average predicted probability", f"{100 * scored['delay_probability'].mean():.1f}%")
+    b.metric("Predicted late", f"{100 * scored['predicted_delayed'].mean():.1f}%")
+    c.metric("Average chance", f"{100 * scored['delay_probability'].mean():.1f}%")
     busiest = scored["origin"].value_counts().head(30).index.tolist()
     airport = st.selectbox("Departure airport", ["All airports"] + busiest, key="scored_airport")
     shown = scored if airport == "All airports" else scored[scored["origin"] == airport]
@@ -792,7 +828,7 @@ def scored_flights():
     counts = (shown["delay_probability"] * 20).astype(int).clip(upper=19).value_counts()
     histogram = pd.DataFrame({"from": counts.index * 5, "to": counts.index * 5 + 5, "flights": counts.values})
     chart_card(
-        alt.Chart(histogram, title=f"{airport}: flights by predicted probability")
+        alt.Chart(histogram, title=f"{airport}: flights by predicted chance ({name})")
         .mark_bar(color=BLUE)
         .encode(
             x=alt.X("from:Q", bin="binned", title="Chance of 15+ min late (%)"),
@@ -805,8 +841,12 @@ def scored_flights():
     )
     shown = shown.sort_values("delay_probability", ascending=False).head(200).assign(
         percent=lambda t: 100 * t["delay_probability"], flagged=lambda t: t["predicted_delayed"] == 1)
+    columns = ["scheduled_departure", "flight", "origin", "dest", "percent", "flagged", "arrival_delay_minutes"]
+    if "schedule_probability" in shown:
+        shown = shown.assign(schedule=100 * shown["schedule_probability"])
+        columns.insert(5, "schedule")
     table_card(
-        shown[["scheduled_departure", "flight", "origin", "dest", "percent", "flagged", "arrival_delay_minutes"]],
+        shown[columns],
         hide_index=True,
         use_container_width=True,
         column_config={
@@ -814,64 +854,130 @@ def scored_flights():
             "flight": "Flight",
             "origin": "From",
             "dest": "To",
-            "percent": st.column_config.ProgressColumn("Chance of 15+ min late (%)", format="%.0f", min_value=0, max_value=100),
-            "flagged": st.column_config.CheckboxColumn("Flagged"),
-            "arrival_delay_minutes": st.column_config.NumberColumn("Arrival delay (min)", format="%d"),
+            "percent": st.column_config.ProgressColumn(f"{name} chance (%)", format="%.0f", min_value=0, max_value=100),
+            "flagged": st.column_config.CheckboxColumn("Predicted late"),
+            "schedule": st.column_config.NumberColumn("Logistic regression (%)", format="%.0f"),
+            "arrival_delay_minutes": st.column_config.NumberColumn("Real arrival delay (min)", format="%d"),
         },
     )
-    latest = scored.iloc[-1]
-    st.caption(f"The 200 riskiest flights shown. Scored with {latest['model']}, version {latest['model_version']}.")
+    st.caption("The 200 riskiest flights.")
     outcome_check(scored)
 
 
+# The models' inputs in words
+INPUT_NAMES = {
+    "Month": "Month", "DayOfWeek": "Day of week", "dep_hour": "Departure hour", "arr_hour": "Arrival hour",
+    "Distance": "Distance", "CRSElapsedTime": "Flight duration", "origin_hour_departures": "Traffic at departure airport",
+    "dest_hour_arrivals": "Traffic at arrival airport", "airline_rate": "Airline: past late rate",
+    "origin_rate": "Departure airport: past late rate", "dest_rate": "Arrival airport: past late rate",
+    "origin_hour_rate": "Departure airport and hour: past late rate",
+    "dest_hour_rate": "Arrival airport and hour: past late rate", "route_rate": "Route: past late rate",
+    "airline_origin_rate": "Airline at departure airport: past late rate", "flight_rate": "Flight number: past late rate",
+    "inbound_dep_delay": "Previous flight: departure delay", "inbound_arr_delay": "Previous flight: arrival delay",
+    "inbound_overdue": "Previous flight: overdue", "turnaround": "Time on ground before this flight",
+    **{f"{group}_{what}": f"{where}: {measure}, last 3 h"
+       for group, where in (("origin", "Departure airport"), ("dest", "Arrival airport"), ("airline", "Airline"),
+                            ("airline_origin", "Airline at departure airport"))
+       for what, measure in (("departures", "flights"), ("late_rate", "late share"), ("delay", "average delay"),
+                             ("cancelled", "cancellations"))},
+}
+
+
+def inputs_chart(folder, title):
+    importance = csv(folder, "feature_importance.csv").head(8)
+    importance["input"] = importance["feature"].map(INPUT_NAMES).fillna(importance["feature"])
+    return (
+        alt.Chart(importance, title=title)
+        .mark_bar(color=BLUE, cornerRadiusEnd=3)
+        .encode(x=alt.X("importance:Q", title="Share of importance"),
+                y=alt.Y("input:N", sort="-x", title=None, axis=alt.Axis(labelLimit=320, labelOverlap=False)),
+                tooltip=["input:N", alt.Tooltip("importance:Q", format=".3f")])
+        .properties(height=270)
+    )
+
+
+def two_models():
+    """The models that make predictions, side by side on the same test year."""
+    metrics = csv(MODEL, "metrics.csv")
+    if metrics is None:
+        return
+    with open(os.path.join(MODEL, "run_info.json"), encoding="utf-8") as f:
+        info = json.load(f)
+    folder = os.path.join(MODEL, "same_day")
+    same_day = csv(folder, "metrics.csv")
+
+    def row(frame, name, model, when, uses, used_for):
+        test = frame[frame["split"].str.startswith("test") & (frame["model"] == name)].iloc[0]
+        return {"model": model, "when": when, "uses": uses, "used_for": used_for, "roc_auc": test["roc_auc"],
+                "top10": 100 * test["top10pct_delay_rate"]}
+
+    rows = [row(metrics, info["best_model"], info["best_model"], "Any time before", "Schedule and past years",
+                "Trying one flight")]
+    if same_day is not None:
+        with open(os.path.join(folder, "meta.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        rows.append(row(same_day, meta["model"], "LightGBM", f"{meta['horizon_minutes'] // 60} hours before departure",
+                        "The same, plus today's delays", "Replayed flights"))
+    section("Will the flight arrive 15+ minutes late?")
+    table_card(
+        pd.DataFrame(rows),
+        hide_index=True,
+        use_container_width=True,
+        column_config={
+            "model": "Model",
+            "when": "Predicts",
+            "uses": "Uses",
+            "used_for": "Used for",
+            "roc_auc": st.column_config.NumberColumn("ROC AUC", format="%.3f"),
+            "top10": st.column_config.NumberColumn("Late among riskiest 10% (%)", format="%.0f"),
+        },
+    )
+    st.caption(f"Tested on {info['test_year']}. ROC AUC: 0.5 = guessing, 1 = perfect.")
+    if same_day is not None:
+        chart_card(inputs_chart(folder, "LightGBM: what matters most"), use_container_width=True)
+
+
 def model_tab():
-    model_results()
+    two_models()
     flight_form()
     scored_flights()
+    model_results()
 
 
 def model_results():
     metrics = csv(MODEL, "metrics.csv")
     if metrics is None:
-        st.info("No model results yet. Run ml.delay_prediction first.")
+        st.info("No model results yet. Run: bash run_local.sh batch")
         return
     with open(os.path.join(MODEL, "run_info.json"), encoding="utf-8") as f:
         info = json.load(f)
+    name = info["best_model"]
+    section("Details: the schedule-only models")
     years = " and ".join(str(year) for year in info["train_years"])
-    st.caption(
-        f"Predicts arrival 15+ minutes late from the schedule and earlier years. Trained on "
-        f"{info['train_rows']:,} flights of {years}, chosen on {info['validation_year']}, "
-        f"tested on {info['test_year']}. Weather is not an input."
-    )
+    st.caption(f"Trained on {years}, chosen on {info['validation_year']}, tested on {info['test_year']}.")
     test = metrics[metrics["split"].str.startswith("test")].copy()
     scores = test.set_index("model")
-    best, simple = scores.loc[info["best_model"]], scores.loc["History of airport and hour only"]
+    best = scores.loc[name]
     flagged = csv(MODEL, "thresholds_test.csv")
     flagged = flagged[(flagged["threshold"] - info["threshold"]).abs() < 1e-9].iloc[0]
-    a, b, c, d = st.columns(4)
-    a.metric(f"ROC AUC, {info['best_model'].lower()}", f"{best['roc_auc']:.3f}")
-    b.metric("ROC AUC, airport and hour history", f"{simple['roc_auc']:.3f}")
-    c.metric("Delayed among the riskiest 10%", f"{100 * best['top10pct_delay_rate']:.1f}%")
-    d.metric("Delayed among all flights", f"{100 * best['delay_rate']:.1f}%")
     st.caption(
-        f"The schedule alone does not predict delays well. Flagging flights at probability {info['threshold']:.2f} "
-        f"or more marks {100 * flagged['flagged_share']:.0f}% of them, finds {100 * flagged['recall']:.0f}% of the "
-        f"delays and is right {100 * flagged['precision']:.0f}% of the time."
+        f"{name} warns from {100 * info['threshold']:.0f}%: it warns on {100 * flagged['flagged_share']:.0f}% of flights, "
+        f"catches {100 * flagged['recall']:.0f}% of late ones and is right {100 * flagged['precision']:.0f}% of the time. "
+        f"{100 * best['delay_rate']:.0f}% of all flights are late."
     )
-
     test["top10pct_delay_rate"] *= 100
     table_card(
         test[["model", "roc_auc", "pr_auc", "brier", "log_loss", "top10pct_delay_rate", "top10pct_lift"]],
         hide_index=True,
         use_container_width=True,
         column_config={
-            "model": f"Model, tested on {info['test_year']}",
+            "model": "Model",
             "roc_auc": st.column_config.NumberColumn("ROC AUC", format="%.3f"),
             "pr_auc": st.column_config.NumberColumn("PR AUC", format="%.3f"),
             "brier": st.column_config.NumberColumn("Brier (lower is better)", format="%.4f"),
             "log_loss": st.column_config.NumberColumn("Log loss (lower is better)", format="%.4f"),
-            "top10pct_delay_rate": st.column_config.NumberColumn("Delayed in riskiest 10% (%)", format="%.1f"),
-            "top10pct_lift": st.column_config.NumberColumn("Lift", format="%.2f"),
+            "top10pct_delay_rate": st.column_config.NumberColumn("Late among riskiest 10% (%)", format="%.1f"),
+            "top10pct_lift": st.column_config.NumberColumn("Times the average", format="%.2f"),
         },
     )
     calibration = csv(MODEL, "calibration_test.csv")
@@ -881,21 +987,13 @@ def model_results():
     top = float(calibration[["predicted", "observed"]].max().max())
     diagonal = alt.Chart(pd.DataFrame({"x": [0, top], "y": [0, top]})).mark_line(color="#c2c2c2").encode(x="x:Q", y="y:Q")
     points = alt.Chart(calibration).mark_line(color=BLUE, point=True).encode(
-        x=alt.X("predicted:Q", title="Predicted delay probability (%)"),
-        y=alt.Y("observed:Q", title="Observed delay rate (%)"),
+        x=alt.X("predicted:Q", title="Predicted chance (%)"),
+        y=alt.Y("observed:Q", title="Actually late (%)"),
         tooltip=[alt.Tooltip("predicted:Q", format=".1f"), alt.Tooltip("observed:Q", format=".1f"), "flights:Q"],
     )
-    importance = csv(MODEL, "feature_importance.csv").head(10)
-    features = (
-        alt.Chart(importance, title="Most used inputs of the gradient boosted trees")
-        .mark_bar(color=BLUE, cornerRadiusEnd=3)
-        .encode(x=alt.X("importance:Q", title="Importance"), y=alt.Y("feature:N", sort="-x", title=None),
-                tooltip=["feature:N", alt.Tooltip("importance:Q", format=".3f")])
-        .properties(height=270)
-    )
-    title = f"Calibration of {info['best_model'].lower()} on {info['test_year']} (grey: perfect)"
-    show((diagonal + points).properties(height=270, title=title), features)
-    st.caption("Where the blue line falls below the grey one, the model overstates the risk. Do not read high probabilities literally.")
+    show((diagonal + points).properties(height=270, title=f"{name}: predicted vs real (grey = perfect)"),
+         inputs_chart(MODEL, "Gradient boosted trees: top inputs (comparison only)"))
+    st.caption("Blue below grey: the model overestimates the risk.")
 
 
 STYLE = """
@@ -1004,11 +1102,11 @@ def period_filter(days):
     """The years the Overview covers, next to the state of the data behind the dashboard."""
     low, high = int(days["year"].min()), int(days["year"].max())
     left, right = st.columns([2, 3])
-    picked = left.slider("Overview period", low, high, (low, high), key="overview_years") if low < high else (low, high)
+    picked = left.slider("Years", low, high, (low, high), key="overview_years") if low < high else (low, high)
     live = view("serving_live_flights")
-    speed = "🟢 Speed layer has flights" if live is not None and not live.empty else "⚪ Speed layer idle"
+    speed = "🟢 Live feed on" if live is not None and not live.empty else "⚪ No live feed"
     right.markdown(
-        f'<div class="status">🟢 Batch layer through {days["flight_date"].max():%d %b %Y} &nbsp;·&nbsp; {speed}'
+        f'<div class="status">🟢 Data up to {days["flight_date"].max():%d %b %Y} &nbsp;·&nbsp; {speed}'
         f' &nbsp;·&nbsp; {len(days):,} days &nbsp;·&nbsp; {days["flights"].sum():,.0f} flights</div>',
         unsafe_allow_html=True,
     )
@@ -1058,13 +1156,13 @@ def overview_tab(days):
         tooltip=[alt.Tooltip("when:T", format="%b %Y"), alt.Tooltip("delayed_pct:Q", format=".1f")])
     left, right = st.columns([2, 1])
     card(left, alt.layer(volume, late).resolve_scale(y="independent")
-         .properties(height=250, title="12-month average: flights a month (blue), late departures (orange)"))
+         .properties(height=250, title="Flights per month (blue) and late departures % (orange), 12-month average"))
     reasons = ["carrier", "weather", "nas", "security"]
     shares = pd.DataFrame({
         "reason": ["Carrier", "Weather", "Air system", "Security"],
         "count": [selected[f"cancelled_{r}"].sum() for r in reasons],
     })
-    card(right, alt.Chart(shares, title="Cancellations by recorded reason (2003 on)").mark_arc(innerRadius=48, outerRadius=78).encode(
+    card(right, alt.Chart(shares, title="Why flights were cancelled (2003 on)").mark_arc(innerRadius=48, outerRadius=78).encode(
         theta="count:Q",
         color=alt.Color("reason:N", title=None, scale=alt.Scale(range=[BLUE, ORANGE, AQUA, YELLOW]),
                         legend=alt.Legend(orient="right")),
@@ -1105,8 +1203,8 @@ def overview_tab(days):
             column_config={
                 "start": "From",
                 "end": "To",
-                "reference_event": "Known disruption",
-                "excess_cancellations": st.column_config.NumberColumn("Excess cancellations", format="%d"),
+                "reference_event": "Known event",
+                "excess_cancellations": st.column_config.NumberColumn("Extra cancellations", format="%d"),
                 "peak_cancel_rate": st.column_config.ProgressColumn("Peak cancelled (%)", format="%.0f",
                                                                     min_value=0, max_value=100),
             },
@@ -1122,7 +1220,8 @@ st.markdown(
     f'<div><span class="pill">Lambda architecture</span><span class="pill">Spark · Kafka · Cassandra</span>{kibana}</div></div>',
     unsafe_allow_html=True,
 )
-overview, live, stream, history, anomalies, model = st.tabs(["Overview", "Live", "Stream", "History", "Abnormal days", "Delay prediction"])
+overview, live, stream, history, anomalies, model = st.tabs(
+    ["Overview", "Live flights", "Replayed flights", "History", "Unusual days", "Delay prediction"])
 with overview:
     overview_tab(days)
 with live:

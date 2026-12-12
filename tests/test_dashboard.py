@@ -175,9 +175,9 @@ def test_faults_injected_on_purpose_are_reported(folders):
 
 def test_the_scoring_step_shows_only_in_a_run_that_scores(folders):
     status(folders, "topic", "replay", "stream", "score", "verify", "done")
-    assert "Score delays" in " ".join(m.value for m in run().markdown)
+    assert "Predict delays" in " ".join(m.value for m in run().markdown)
     status(folders, "topic", "replay", "stream", "verify", "done")
-    assert "Score delays" not in " ".join(m.value for m in run().markdown)
+    assert "Predict delays" not in " ".join(m.value for m in run().markdown)
 
 
 def test_progress_follows_the_messages_the_job_has_read(folders):
@@ -209,7 +209,7 @@ def test_the_form_shows_the_probability_of_the_exported_model(folders):
     expected = portable.load(str(folder)).predict("DL", "1", "ATL", "JFK", dt.date(2024, 7, 19), 1800, 2015)
     chance = next(m for m in app.metric if m.label == "Chance of arriving 15+ min late")
     assert chance.value == f"{100 * expected['probability']:.1f}%"
-    assert expected["delayed"] and "Flagged" in texts(app.warning)
+    assert expected["delayed"] and "Likely late" in texts(app.warning)
 
 
 def test_only_routes_from_the_chosen_airport_can_be_picked(folders):
@@ -227,7 +227,7 @@ def test_scored_flights_are_listed_riskiest_first(folders):
     assert flights.value == "40"
     table = next(d.value for d in app.dataframe if "flagged" in d.value.columns)
     assert list(table["percent"]) == sorted(table["percent"], reverse=True)
-    assert "Predictions against what happened" not in " ".join(m.value for m in app.markdown)
+    assert "Prediction vs reality" not in " ".join(m.value for m in app.markdown)
 
 
 def test_a_flight_scored_twice_counts_once(folders):
@@ -245,8 +245,8 @@ def test_known_arrivals_are_compared_with_the_predictions(folders):
     scored(folders, 100, arrival=lambda i, p: 30 if p >= 0.3 else 0)
     app = run()
     assert not app.exception
-    late = next(m for m in app.metric if m.label == "Late among flagged flights")
-    caught = next(m for m in app.metric if m.label == "Late flights that were flagged")
+    late = next(m for m in app.metric if m.label == "Predicted late that were late")
+    caught = next(m for m in app.metric if m.label == "Late flights caught")
     assert late.value == "87.5%"
     assert caught.value == "100.0%"
 
@@ -265,7 +265,7 @@ def test_the_speed_layer_is_compared_with_the_usual_rate_of_its_routes(folders):
     live_flights(folders, 60)
     app = run()
     assert not app.exception
-    assert "Orange: what the speed layer saw" in texts(app.caption)
+    assert "Orange: live flights" in texts(app.caption)
     app.radio(key="compare_by").set_value("Airline").run()
     assert not app.exception
     assert "airlines with 30+ flights" in texts(app.caption)
@@ -284,11 +284,55 @@ def test_the_stream_tab_charts_flights_per_hour_and_airlines(folders):
     assert not app.exception
     titles = chart_titles(app)
     assert "ATL: flights per hour" in titles
-    assert "Departed 15+ min late, 15 busiest airlines (%)" in titles
+    assert "Flights leaving 15+ min late, 15 busiest airlines (%)" in titles
 
 
 def test_scored_flights_are_charted_by_probability(folders):
     scored(folders, 40)
     app = run()
     assert not app.exception
-    assert "All airports: flights by predicted probability" in chart_titles(app)
+    assert "All airports: flights by predicted chance (Logistic regression)" in chart_titles(app)
+
+
+def test_the_two_models_are_compared_when_both_scored_the_stream(folders):
+    # The same-day probability follows what happened, the schedule one runs against it
+    scored(folders, 100, arrival=lambda i, p: 30 if p >= 0.5 else 0)
+    path = folders / "stream" / "predictions" / "batch_id=00000000" / "part-0.parquet"
+    frame = pd.read_parquet(path)
+    frame["schedule_probability"] = 1 - frame["delay_probability"]
+    frame["schedule_flagged"] = (frame["schedule_probability"] >= 0.2).astype(int)
+    frame.to_parquet(path, index=False)
+    app = run()
+    assert not app.exception
+    table = next(d.value for d in app.dataframe if "auc" in d.value.columns)
+    assert list(table["auc"]) == [0.0, 1.0]
+
+
+def test_the_same_day_model_is_listed_next_to_the_schedule_one(folders):
+    columns = "model,split,roc_auc,pr_auc,brier,top10pct_delay_rate"
+    model = folders / "model"
+    (model / "same_day").mkdir()
+    (model / "metrics.csv").write_text(f"{columns},log_loss,top10pct_lift,delay_rate\n"
+                                       "Logistic regression,test 2024,0.649,0.31,0.16,0.37,0.5,1.8,0.2\n"
+                                       "History of airport and hour only,test 2024,0.628,0.29,0.16,0.32,0.5,1.5,0.2\n",
+                                       encoding="utf-8")
+    (model / "run_info.json").write_text(json.dumps({
+        "best_model": "Logistic regression", "train_years": [2021, 2022], "train_rows": 1000, "validation_year": 2023,
+        "test_year": 2024, "threshold": 0.2}), encoding="utf-8")
+    (model / "thresholds_test.csv").write_text("threshold,flagged_share,precision,recall,f1\n0.2,0.5,0.3,0.7,0.4\n",
+                                               encoding="utf-8")
+    (model / "calibration_test.csv").write_text("bin,flights,predicted,observed\n1,900,0.1,0.1\n4,900,0.2,0.2\n",
+                                                encoding="utf-8")
+    (model / "feature_importance.csv").write_text("feature,importance\nMonth,1.0\n", encoding="utf-8")
+    (model / "same_day" / "metrics.csv").write_text(f"{columns}\nLightGBM with the day so far,test 2024,0.789,0.6,0.12,0.72\n",
+                                                    encoding="utf-8")
+    (model / "same_day" / "feature_importance.csv").write_text(
+        "feature,importance\ninbound_dep_delay,1.0\n", encoding="utf-8")
+    (model / "same_day" / "meta.json").write_text(json.dumps({
+        "model": "LightGBM with the day so far", "horizon_minutes": 120, "lookback_minutes": 180}), encoding="utf-8")
+    app = run()
+    assert not app.exception
+    table = next(d.value for d in app.dataframe if "used_for" in d.value.columns)
+    assert list(table["model"]) == ["Logistic regression", "LightGBM"]
+    assert list(table["roc_auc"]) == [0.649, 0.789]
+    assert "2 hours before departure" in list(table["when"])

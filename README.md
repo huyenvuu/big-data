@@ -44,7 +44,7 @@ flowchart LR
 | Speed | Live flights from the API into BigQuery; windowed statistics on the stream; the delay probability of each flight in the stream | `aviation_stack/`, `streaming/`, `ml/score_stream.py` |
 | Serving | Views defined once in SQL, for BigQuery and Spark | `us_bearu_monthly/app/sql/`, `serving/` |
 | Analysis | Charts over the whole history, abnormal cancellation days, arrival delay prediction; model versions kept in a registry | `analytics/`, `ml/` |
-| Presentation | Streamlit dashboard with the tabs Overview, Live, Stream, History, Abnormal days, Delay prediction; Kibana dashboard over the stream's results | `dashboard/`, `elasticsearch/kibana/` |
+| Presentation | Streamlit dashboard with the tabs Overview, Live flights, Replayed flights, History, Unusual days, Delay prediction; Kibana dashboard over the stream's results | `dashboard/`, `elasticsearch/kibana/` |
 | Storage | HDFS for the history and the stream checkpoint; Cassandra and Elasticsearch for the stream's results | `k8s/hdfs*.yaml`, `streaming/cassandra_schema.cql`, `elasticsearch/`, `k8s/elk.yaml` |
 | Infrastructure | Local Kubernetes cluster, Google Cloud scripts, CI | `k8s/`, `setup/`, `.github/` |
 
@@ -97,7 +97,7 @@ bash k8s/benchmark.sh
 uv run python -m benchmarks.report --results out/cluster/bench/results.jsonl --output docs/cluster
 
 # 4. The speed layer: replay a week into Kafka, compute windows, check them, lose an executor
-#    (the Stream tab of a dashboard with AERO_STREAM on the shared folder shows each step as it runs)
+#    (the Replayed flights tab of a dashboard with AERO_STREAM on the shared folder shows each step as it runs)
 KILL_EXECUTOR=1 bash k8s/stream-demo.sh
 KILL_BROKER=1 KILL_EXECUTOR=1 bash k8s/stream-demo.sh    # also kill a Kafka broker during the replay
 
