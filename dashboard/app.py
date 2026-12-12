@@ -407,7 +407,6 @@ def served_windows(airport):
         table_card(frame, hide_index=True, use_container_width=True)
 
 
-@st.fragment(run_every="3s")
 def airline_delays():
     windows = stream_frame("airline_windows")
     if windows is None:
@@ -430,6 +429,7 @@ def airline_delays():
     )
 
 
+@st.fragment(run_every="3s")
 def stream_tab():
     progress = progress_frame()
     running = run_status(progress)
