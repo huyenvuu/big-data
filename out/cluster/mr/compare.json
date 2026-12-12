@@ -1,0 +1,8 @@
+{
+  "dates": 273,
+  "flights": 5298998,
+  "mapreduce_seconds": 43.0,
+  "spark_seconds_same_csv": 7.7,
+  "dates_differing_mapreduce_vs_spark": 0,
+  "dates_differing_mapreduce_vs_batch_view": 0
+}
