@@ -158,10 +158,10 @@ def charts():
         "Delay rate of the 15 busiest airlines", "aero-airline-windows", columns, order, "lnsXY",
         xy("bar_horizontal", "airline", ["delayed"], legend=False))
 
-    columns = {"probability": histogram("delay_probability", "Predicted probability of arriving 15+ min late", 20),
+    columns = {"probability": histogram("delay_probability", "Chance of arriving 15+ min late (LightGBM)", 20),
                "flights": count("Flights")}
     found["aero-delay-probability"] = lens(
-        "Delay model: predicted probabilities of the replayed flights", "aero-delay-predictions", columns,
+        "LightGBM: predicted delay chance of replayed flights", "aero-delay-predictions", columns,
         ["probability", "flights"], "lnsXY", xy("bar", "probability", ["flights"], legend=False))
     return found
 
