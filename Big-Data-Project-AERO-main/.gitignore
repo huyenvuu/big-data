@@ -19,7 +19,5 @@ Results
 
 .credentials.json
 
-# local data and results
-/out/
 .pytest_cache/
 /looker/data/
