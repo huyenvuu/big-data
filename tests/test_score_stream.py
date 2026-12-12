@@ -5,12 +5,14 @@ import glob
 import json
 import os
 
+import numpy as np
+import pandas as pd
 import pytest
 from pyspark.sql import functions as F
 from test_portable import lookups, training_rows
 
 from aviation_stack.flight_schema import parse_events
-from ml import delay_prediction, portable, score_stream
+from ml import delay_prediction, portable, same_day, score_stream
 from streaming import es_sink, replay
 
 AIRPORTS = ["ATL", "JFK", "BOS"]
@@ -147,3 +149,35 @@ def test_without_the_option_nothing_goes_to_elasticsearch(spark, tmp_path, model
     output, _ = run_stream(spark, tmp_path, model_folder, [[message(1, 800)]])
     assert sent == []
     assert spark.read.parquet(os.path.join(output, "predictions")).count() == 1
+
+
+@pytest.fixture(scope="module")
+def with_same_day(model_folder, tmp_path_factory):
+    """A tiny ml.same_day model in <model>/same_day: late exactly when the origin has been late lately."""
+    work = tmp_path_factory.mktemp("work")
+    chance = np.random.default_rng(1)
+    for year in (2021, 2022, 2023, 2024):
+        frame = pd.DataFrame(chance.random((4000, len(same_day.INPUTS))), columns=same_day.INPUTS)
+        frame["label"] = (frame["origin_late_rate"] > 0.5).astype(float)
+        (work / "features" / str(year)).mkdir(parents=True)
+        frame.to_parquet(work / "features" / str(year) / "part-0.parquet", index=False)
+    pd.DataFrame([(2025, 7, a, 0.0) for a in AIRPORTS], columns=["Year", "Month", "airport", "offset"]).to_csv(
+        work / "offsets.csv", index=False)
+    same_day.train(str(work), str(model_folder / "same_day"), train_rows=8000)
+    return model_folder
+
+
+def test_the_same_day_model_goes_in_front_and_keeps_the_schedule_one(spark, with_same_day, tmp_path):
+    model, tables, about = score_stream.load_model(str(with_same_day))
+    today = score_stream.SameDay(str(with_same_day / "same_day"))
+    write = score_stream.batch_writer(str(tmp_path), model, tables, about, today=today)
+    # The first batch holds a very late departure; the flight of the second leaves five hours after it
+    for batch_id, sent in enumerate(([message(1, 800, delay=90.0)], [message(2, 1200)])):
+        write(score_stream.flights(parse_events(records(spark, sent)), AIRPORTS), batch_id)
+    found = {r["flight"]: r for r in spark.read.parquet(str(tmp_path / "predictions")).collect()}
+    assert set(found) == {"DL1", "DL2"}
+    assert found["DL2"]["model"] == same_day.NAME
+    assert found["DL2"]["delay_probability"] > 0.5  # it saw the late departure of the batch before
+    assert 0 < found["DL2"]["schedule_probability"] < 1
+    assert "id" not in found["DL2"].asDict()
+    assert len(glob.glob(str(tmp_path / "recent" / "batch_id=*"))) == 2

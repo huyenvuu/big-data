@@ -155,7 +155,7 @@ uv sync
 uv run python -m batch.ingest_history --output out/history   # the master dataset, once
 
 bash run_local.sh infra     # Kafka, Elasticsearch, Kibana
-bash run_local.sh batch     # batch views, analysis, abnormal days, delay model (once)
+bash run_local.sh batch     # batch views, analysis, abnormal days, delay models (once; SAME_DAY=0 on a small machine)
 bash run_local.sh stream    # replay 19-20 July 2024, windows, check against batch, delay scores
 bash run_local.sh ui        # dashboard
 bash run_local.sh down      # stop everything; results stay in out/
@@ -199,9 +199,15 @@ SPARK_LOCAL_DIRS=$HOME/spark-tmp TMPDIR=$HOME/tmp PYSPARK_SUBMIT_ARGS="--driver-
 # Keep this version, and use it only if it is not worse than the one in use
 uv run python -m ml.registry promote --candidate out/delay_model --registry out/model_registry
 
-# The delay probability of each replayed flight (same topic as window_stats)
+# A second model that also knows the day so far (about 14 GB of memory, see below)
+SPARK_LOCAL_DIRS=$HOME/spark-tmp TMPDIR=$HOME/tmp PYSPARK_SUBMIT_ARGS="--driver-memory 11g pyspark-shell" \
+    uv run python -m ml.same_day --master out/history --output out/delay_model/same_day \
+    --work $HOME/.cache/aero/same_day
+
+# The delay probability of each replayed flight (same topic as window_stats); --same-day uses the second model
 PYSPARK_SUBMIT_ARGS="--packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.4 pyspark-shell" \
-    uv run python -m ml.score_stream --model out/delay_model --output out/stream --available-now
+    uv run python -m ml.score_stream --model out/delay_model --output out/stream --available-now \
+    --max-offsets 5000 --same-day
 
 # Elasticsearch and Kibana (http://localhost:5601/app/dashboards#/view/aero-speed-layer)
 docker compose -f elasticsearch/docker-compose.yml up -d
@@ -220,6 +226,21 @@ docker run -p 8501:8501 -v "$PWD/out:/out" \
 
 The monthly flow can also train the model again and let the registry decide whether to use it:
 add `--retrain-model out/delay_model_new --registry out/model_registry` to `flow.batch_recompute_flow`.
+The flow does not train the second model, and the registry judges a version by the first one only.
+
+### The two delay models
+
+| | `ml.delay_prediction` | `ml.same_day` |
+|---|---|---|
+| When it predicts | Any time ahead, from the schedule | 2 hours before departure |
+| Knows | The schedule and delay rates of earlier years | Also the aircraft's previous flight, and the last 3 hours at the airports and the airline |
+| Algorithm | Logistic regression (Spark MLlib) | LightGBM |
+| Used by | The dashboard's form, and the stream | The stream with `--same-day` |
+
+Both are trained on 2021-2022 and tested on 2024; their figures answer different questions and are shown
+side by side in the dashboard. The second one is somewhat optimistic: BTS records the aircraft that really
+flew. In the stream demonstration a flight is scored when its departure message arrives, with inputs as of two
+hours before; a live system would need a schedule feed to score it ahead of time.
 
 ## Live data and Google Cloud
 
@@ -238,7 +259,8 @@ uv run pytest        # needs Java 17
 They cover ingestion, the serving SQL, the streaming job (late and repeated messages), what is
 written to Cassandra and Elasticsearch, the monthly API with stand-ins for Google Cloud, the
 dashboard, the Looker Studio export, the two models, the model without Spark (same probabilities as
-Spark), the scoring job and the model registry. `uv.lock` pins every version. Lint:
+Spark), the same-day inputs (nothing later than two hours before, and the same in the stream as in
+training), the scoring job and the model registry. `uv.lock` pins every version. Lint:
 
 ```bash
 uv run ruff check .

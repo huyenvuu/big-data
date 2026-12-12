@@ -40,7 +40,7 @@ MARKER_HOURS = 48
 WEBHDFS_PORT = 9870  # the NameNode's HTTP port
 COLUMNS = [
     "FlightDate", "Reporting_Airline", "Flight_Number_Reporting_Airline", "Origin", "Dest",
-    "CRSDepTime", "DepDelay", "CRSArrTime", "ArrDelay", "Cancelled", "Diverted",
+    "CRSDepTime", "DepDelay", "CRSArrTime", "ArrDelay", "Cancelled", "Diverted", "Tail_Number",
 ]
 
 
@@ -87,6 +87,8 @@ def to_event(row):
         "airline": {"iata": airline},
         "flight": {"number": number, "iata": airline + number, "codeshared": None},
     }
+    if row.get("Tail_Number"):
+        message["aircraft"] = {"registration": row["Tail_Number"]}
     # The moment the departure, or the cancelled slot, became known
     return actual or scheduled, message
 

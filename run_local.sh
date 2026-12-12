@@ -3,12 +3,13 @@
 # dataset in out/history; Linux, macOS or WSL (Spark does not write files on plain Windows).
 #
 #   bash run_local.sh infra     start Kafka, Elasticsearch and Kibana
-#   bash run_local.sh batch     batch views, analysis, abnormal days, and the delay model if there is none
+#   bash run_local.sh batch     batch views, analysis, abnormal days, and the delay models if there are none
 #   bash run_local.sh stream    replay flights into Kafka, compute windows, check them, score delays
 #   bash run_local.sh ui        build and start the dashboard
 #   bash run_local.sh down      stop the containers (out/ and the Elasticsearch data are kept)
 #
 # The replayed days: START=2024-07-10 END=2024-07-10 bash run_local.sh stream
+# The model that knows the day so far needs about 14 GB to train; SAME_DAY=0 leaves it out
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -77,6 +78,11 @@ batch() {
     step "Delay model (about 15 minutes)"
     spark "" ml.delay_prediction --master out/history --output out/delay_model
   fi
+  if [ "${SAME_DAY:-1}" = 1 ] && [ ! -f out/delay_model/same_day/meta.json ]; then
+    step "Delay model with the day so far (about 15 minutes)"
+    PYSPARK_SUBMIT_ARGS="--driver-memory 11g pyspark-shell" "${PY[@]}" -m ml.same_day --master out/history \
+      --output out/delay_model/same_day --work "$HOME/.cache/aero/same_day"
+  fi
 }
 
 stream() {
@@ -101,8 +107,10 @@ stream() {
   spark "--jars $ES_JAR" streaming.verify --master out/history --start "$START" --end "$END" --output out/stream \
     --elasticsearch "$ES"
   step "Delay probability of each flight"
+  today=()
+  if [ "${SAME_DAY:-1}" = 1 ] && [ -f out/delay_model/same_day/meta.json ]; then today=(--same-day); fi
   spark "--packages $KAFKA_PACKAGE --jars $ES_JAR" ml.score_stream --model out/delay_model --output out/stream \
-    --available-now --elasticsearch "$ES"
+    --available-now --max-offsets 5000 --elasticsearch "$ES" "${today[@]}"
 }
 
 ui() {

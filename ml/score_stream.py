@@ -9,6 +9,11 @@ calendar and the scheduled hours come from the message, the rest from the lookup
 (portable/by_year/Y), else the latest earlier set, else the oldest one, so replayed history is not
 scored with tables that already know how it ended.
 
+With --same-day the LightGBM model of ml.same_day (<model>/same_day) decides delay_probability, and the
+schedule model's figure stays next to it as schedule_probability. It needs the departures of the last
+day, which the job keeps in <output>/recent, one folder per micro-batch. A flight's inputs are as of two
+hours before its departure, but it is scored when its message arrives, at departure.
+
 Each micro-batch writes <output>/predictions/batch_id=NNNNNNNN, overwritten if Spark repeats the
 batch. With --elasticsearch the rows also go to the index aero-delay-predictions, where scoring a
 flight again replaces its document.
@@ -26,12 +31,14 @@ import logging
 import os
 from functools import reduce
 
+import pandas as pd
 from pyspark.ml import PipelineModel
 from pyspark.ml.functions import vector_to_array
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from aviation_stack.flight_schema import load_us_airports, parse_events
+from ml import same_day
 from ml.delay_prediction import HISTORY_KEYS
 from streaming import es_sink, window_stats
 from streaming.replay import TOPIC
@@ -59,6 +66,10 @@ def flights(events: DataFrame, airports) -> DataFrame:
             F.col("departure.scheduled").alias("scheduled"),
             F.col("arrival.scheduled").alias("arrival_scheduled"),
             F.col("arrival.delay").alias("arrival_delay"),
+            F.col("aircraft.registration").alias("tail"),
+            F.col("departure.delay").alias("departure_delay"),
+            (F.col("flight_status") == "cancelled").cast("double").alias("cancelled"),
+            F.xxhash64("flight_date", "flight.iata", "departure.iata", "departure.scheduled").alias("id"),
             # As in window_stats, so a repeated message falls in the same place
             F.to_timestamp(F.coalesce("departure.actual", "departure.scheduled")).alias("event_time"),
         )
@@ -130,8 +141,8 @@ def features(rows: DataFrame, tables) -> DataFrame:
     )
 
 
-def score(rows: DataFrame, lookups: Lookups, model: PipelineModel, about) -> DataFrame:
-    """Predictions for a static frame of flights(), in the columns of the predictions folder."""
+def schedule_inputs(rows: DataFrame, lookups: Lookups) -> DataFrame:
+    """features() of each flight, with the tables of its year."""
     year = F.year(F.to_date("flight_date"))
     years = [r[0] for r in rows.select(year).distinct().collect()]
     groups = {}
@@ -139,9 +150,15 @@ def score(rows: DataFrame, lookups: Lookups, model: PipelineModel, about) -> Dat
         groups.setdefault(lookups.choose(y), []).append(y)
     parts = [features(rows.filter(year.isin(ys)), lookups.tables(rows.sparkSession, target))
              for target, ys in sorted(groups.items())]
-    frame = reduce(DataFrame.unionByName, parts)
+    return reduce(DataFrame.unionByName, parts)
+
+
+def score(rows: DataFrame, lookups: Lookups, model: PipelineModel, about, keep=()) -> DataFrame:
+    """Predictions for a static frame of flights(), in the columns of the predictions folder."""
+    frame = schedule_inputs(rows, lookups)
     p = vector_to_array("probability")[1]
     return model.transform(frame).select(
+        *keep,
         F.to_date("flight_date").alias("flight_date"),
         "flight",
         "airline",
@@ -157,6 +174,80 @@ def score(rows: DataFrame, lookups: Lookups, model: PipelineModel, about) -> Dat
     )
 
 
+class SameDay:
+    """The model of ml.same_day on the stream: remembers the departures seen and adds its probability."""
+
+    def __init__(self, folder):
+        import lightgbm as lgb
+
+        with open(os.path.join(folder, "meta.json"), encoding="utf-8") as f:
+            self.meta = json.load(f)
+        self.booster = lgb.Booster(model_file=os.path.join(folder, "model.txt"))
+        self.offsets = pd.read_csv(os.path.join(folder, "offsets.csv"))
+
+    def clocks(self, spark, months):
+        """Airport offsets for the (year, month) pairs asked; a later year uses the latest one known."""
+        parts = []
+        for year, month in months:
+            same = self.offsets[self.offsets["Month"] == month]
+            earlier = same[same["Year"] <= year]
+            chosen = earlier if len(earlier) else same
+            chosen = chosen[chosen["Year"] == (chosen["Year"].max() if len(earlier) else chosen["Year"].min())]
+            parts.append(chosen.assign(Year=year))
+        table = pd.concat(parts)[["Year", "Month", "airport", "offset"]]
+        return spark.createDataFrame(table, "Year int, Month int, airport string, offset double")
+
+    def events(self, rows: DataFrame) -> DataFrame:
+        """flights() rows as same_day.FLIGHT_COLUMNS."""
+        departure, arrival = F.to_timestamp("scheduled"), F.to_timestamp("arrival_scheduled")
+        months = [(r[0], r[1]) for r in rows.select(F.year("flight_date"), F.month("flight_date")).distinct().collect()]
+        clocks = F.broadcast(self.clocks(rows.sparkSession, months))
+        minutes = lambda moment: same_day.day_number(F.to_date(moment)) * 1440 + F.hour(moment) * 60 + F.minute(moment)  # noqa: E731
+        origin = clocks.select(F.col("Year").alias("y"), F.col("Month").alias("m"), F.col("airport").alias("origin"),
+                               F.col("offset").alias("origin_offset"))
+        dest = clocks.select(F.col("Year").alias("y"), F.col("Month").alias("m"), F.col("airport").alias("dest"),
+                             F.col("offset").alias("dest_offset"))
+        return (
+            rows.withColumn("y", F.year("flight_date")).withColumn("m", F.month("flight_date"))
+            .join(origin, ["y", "m", "origin"]).join(dest, ["y", "m", "dest"], "left")
+            .select(
+                "id", (minutes(departure) - F.col("origin_offset")).cast("long").alias("t"),
+                (minutes(arrival) - F.col("dest_offset")).cast("long").alias("arrival_t"), "airline", "tail", "origin", "dest",
+                F.when(F.col("cancelled") == 0, F.col("departure_delay")).cast("double").alias("dep_delay"),
+                F.col("arrival_delay").cast("double").alias("arr_delay"), "cancelled")
+        )
+
+    def add(self, rows: DataFrame, scored: DataFrame, lookups: Lookups, output, batch_id) -> DataFrame:
+        """scored (with id) with this model's probability in front and the schedule model's kept beside it."""
+        spark = rows.sparkSession
+        remembered = os.path.join(output, "recent")
+        self.events(rows).coalesce(1).write.mode("overwrite").parquet(os.path.join(remembered, f"batch_id={batch_id:08d}"))
+        asking = spark.read.parquet(os.path.join(remembered, f"batch_id={batch_id:08d}")).dropDuplicates(["id"])
+        first = asking.agg(F.min("t")).first()[0]
+        known = spark.read.parquet(remembered).filter(F.col("t") >= first - same_day.REACH).dropDuplicates(["id"])
+        today = same_day.features(known.select(*same_day.FLIGHT_COLUMNS), asking)
+        inputs = (
+            schedule_inputs(rows.dropDuplicates(["id"]), lookups).join(today, "id", "left")
+            .select("id", *same_day.INPUTS).toPandas()
+        )
+        # A micro-batch fits the driver, so LightGBM scores it there and the executors need nothing new
+        p = self.booster.predict(inputs[same_day.INPUTS].astype("float32"))
+        found = spark.createDataFrame(pd.DataFrame({"id": inputs["id"], "p": p}), "id long, p double")
+        flagged = (F.col("p") >= F.lit(self.meta["threshold"])).cast("int")
+        return (
+            scored.join(found, "id", "left")
+            .withColumn("schedule_probability", F.col("delay_probability"))
+            .withColumn("schedule_flagged", F.col("predicted_delayed"))
+            # A flight at an airport without a known clock keeps the schedule model's answer
+            .withColumn("delay_probability", F.coalesce("p", "schedule_probability"))
+            .withColumn("predicted_delayed", F.when(F.col("p").isNull(), F.col("schedule_flagged")).otherwise(flagged))
+            .withColumn("model", F.when(F.col("p").isNull(), F.col("model")).otherwise(F.lit(self.meta["model"])))
+            .withColumn("model_version",
+                        F.when(F.col("p").isNull(), F.col("model_version")).otherwise(F.lit(self.meta["version"])))
+            .drop("p")
+        )
+
+
 def load_model(folder):
     """The Spark model, its lookup tables, and what the predictions record about it."""
     with open(os.path.join(folder, "run_info.json"), encoding="utf-8") as f:
@@ -165,13 +256,17 @@ def load_model(folder):
     return PipelineModel.load(os.path.join(folder, "model")), Lookups(os.path.join(folder, "portable")), about
 
 
-def batch_writer(output, model, lookups, about, elasticsearch=None):
+def batch_writer(output, model, lookups, about, elasticsearch=None, today=None):
     """foreachBatch sink: one folder per micro-batch, overwritten if the batch is repeated."""
 
     def write(rows, batch_id):
         rows.persist()
         if not rows.isEmpty():
-            scored = score(rows, lookups, model, about).persist()
+            if today:
+                scored = today.add(rows, score(rows, lookups, model, about, keep=("id",)), lookups, output, batch_id)
+                scored = scored.drop("id").persist()
+            else:
+                scored = score(rows, lookups, model, about).persist()
             scored.coalesce(1).write.mode("overwrite").parquet(
                 os.path.join(output, "predictions", f"batch_id={batch_id:08d}"))
             if elasticsearch:
@@ -182,10 +277,10 @@ def batch_writer(output, model, lookups, about, elasticsearch=None):
     return write
 
 
-def start_query(flights_df, output, checkpoint, model, lookups, about, trigger=None, elasticsearch=None):
+def start_query(flights_df, output, checkpoint, model, lookups, about, trigger=None, elasticsearch=None, today=None):
     writer = (
         flights_df.writeStream.queryName("delay_predictions").outputMode("append")
-        .foreachBatch(batch_writer(output, model, lookups, about, elasticsearch))
+        .foreachBatch(batch_writer(output, model, lookups, about, elasticsearch, today))
         .option("checkpointLocation", os.path.join(checkpoint, "delay_predictions"))
     )
     if trigger:
@@ -208,6 +303,7 @@ def main():
     parser.add_argument("--available-now", action="store_true", help="Process what is in the topic, then stop")
     parser.add_argument("--duration", type=int, default=0, help="Stop after this many seconds")
     parser.add_argument("--elasticsearch", help="host:port of the Elasticsearch that serves the predictions too")
+    parser.add_argument("--same-day", action="store_true", help="Also use the model in <model>/same_day (ml.same_day)")
     args = parser.parse_args()
 
     spark = (
@@ -221,6 +317,9 @@ def main():
     os.makedirs(args.output, exist_ok=True)
     model, lookups, about = load_model(args.model)
     logger.info("Model %s, version %s, tables for %s", about["best_model"], about["version"], sorted(lookups.folders))
+    today = SameDay(os.path.join(args.model, "same_day")) if args.same_day else None
+    if today:
+        logger.info("Model %s, version %s", today.meta["model"], today.meta["version"])
 
     reader = (
         spark.readStream.format("kafka")
@@ -235,7 +334,7 @@ def main():
     scheduled = window_stats.deduplicated(flights(parse_events(reader.load()), load_us_airports()), args.watermark)
     trigger = {"availableNow": True} if args.available_now else {"processingTime": args.trigger}
     query = start_query(scheduled, args.output, args.checkpoint or os.path.join(args.output, "checkpoint"),
-                        model, lookups, about, trigger, args.elasticsearch)
+                        model, lookups, about, trigger, args.elasticsearch, today)
     window_stats.follow([query], os.path.join(args.output, "score_progress.jsonl"), args.duration)
     query.stop()
     spark.stop()

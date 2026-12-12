@@ -154,9 +154,13 @@ if [ -n "${SCORE:-}" ]; then # a second job over the same messages: the delay pr
     echo "No model in /shared/delay_model: train ml/delay_prediction.py with --output <shared folder>/delay_model" >&2
     exit 1
   }
-  SPARK_CONF="$MEMORY" bash k8s/submit.sh score 2 ml/score_stream.py --bootstrap "$BOOTSTRAP" --topic "$TOPIC" \
-    --model /shared/delay_model --output /shared/stream --available-now --max-offsets 10000 \
-    "${score_checkpoint[@]}" "${search[@]}"
+  today=()
+  if "${KUBECTL[@]}" exec deploy/spark-client -- test -f /shared/delay_model/same_day/meta.json; then
+    today=(--same-day) # LightGBM scores in the driver, outside the Java heap
+  fi
+  SPARK_CONF="$MEMORY --conf spark.driver.memoryOverhead=1g" bash k8s/submit.sh score 2 ml/score_stream.py \
+    --bootstrap "$BOOTSTRAP" --topic "$TOPIC" --model /shared/delay_model --output /shared/stream --available-now \
+    --max-offsets 5000 "${score_checkpoint[@]}" "${search[@]}" "${today[@]}"
 fi
 
 stage verify
