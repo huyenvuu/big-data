@@ -44,9 +44,21 @@ es_jar() {
   mv "$ES_JAR.tmp" "$ES_JAR"
 }
 
+# After Docker restarts, Zookeeper may still hold the old broker and Kafka exits once; start it again
+wait_for_kafka() {
+  for _ in $(seq 30); do
+    docker exec kafka kafka-topics --bootstrap-server localhost:29092 --list >/dev/null 2>&1 && return
+    [ "$(docker inspect -f '{{.State.Running}}' kafka)" = true ] || docker start kafka >/dev/null
+    sleep 4
+  done
+  echo "Kafka does not answer: docker logs kafka" >&2
+  exit 1
+}
+
 infra() {
   step "Kafka"
   docker compose -f aviation_stack/docker-compose.yml up -d
+  wait_for_kafka
   step "Elasticsearch and Kibana"
   docker compose -f elasticsearch/docker-compose.yml up -d
   step "Index templates and Kibana dashboard"
