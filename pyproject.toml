@@ -20,6 +20,7 @@ dependencies = [
     "fastapi>=0.119.1,<0.120",  # newer releases break the Prefect 3.4.24 server
     "numpy<2.0",
     "uvicorn>=0.40.0",
+    "defusedxml==0.7.1",
 ]
 
 [dependency-groups]

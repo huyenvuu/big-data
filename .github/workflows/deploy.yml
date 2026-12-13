@@ -103,7 +103,7 @@ jobs:
         env:
           AVIATIONSTACK_API_KEY: ${{ secrets.AVIATIONSTACK_API_KEY }}
           GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
-          AVIATIONSTACK_POLL_SECONDS: ${{ vars.AVIATIONSTACK_POLL_SECONDS || '3600' }}
+          AVIATIONSTACK_POLL_SECONDS: ${{ vars.AVIATIONSTACK_POLL_SECONDS || '28800' }}
         run: |
           if [ -z "$AVIATIONSTACK_API_KEY" ]; then
             echo "Add the AVIATIONSTACK_API_KEY repository secret" >&2
