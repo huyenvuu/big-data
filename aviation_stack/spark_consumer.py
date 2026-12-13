@@ -1,8 +1,10 @@
+import argparse
 import os
 
 from dotenv import load_dotenv
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.functions import col
+from pyspark.sql.functions import min as earliest
 
 from flight_schema import keep_us_domestic, load_us_airports, parse_events
 
@@ -30,7 +32,30 @@ def write_to_bq(batch_df: DataFrame, batch_id):
     writer.mode("append").save()
 
 
+def flight_rows(messages: DataFrame) -> DataFrame:
+    """Kafka records as the rows of the speed table: US domestic flights only."""
+    # Flatten nested fields (Example: Departure Airport)
+    return keep_us_domestic(parse_events(messages), load_us_airports()).withColumn("dept_airport", col("departure.airport"))
+
+
+def save_to_folder(messages: DataFrame, output):
+    """Everything in the topic as Parquet, for a machine without BigQuery.
+
+    The folder is named after the oldest message: running again replaces it with all that has come
+    since, and a topic that was created again gets a folder of its own. Returns the flights written.
+    """
+    first = messages.agg(earliest("timestamp")).first()[0]
+    if first is None:
+        return 0
+    rows = flight_rows(messages)
+    rows.coalesce(1).write.mode("overwrite").parquet(os.path.join(output, f"received_from={first:%Y%m%d%H%M%S}"))
+    return rows.count()
+
+
 def main():
+    parser = argparse.ArgumentParser(description="Speed layer: flights from Kafka to BigQuery or a folder")
+    parser.add_argument("--output", help="Write what the topic holds to this folder and stop, instead of BigQuery")
+    args = parser.parse_args()
     jar_path = "./jar"
     bq_jar = f"{jar_path}/spark-bigquery-with-dependencies_2.12-0.41.1.jar"
     key_path = "./.credentials.json"
@@ -48,24 +73,29 @@ def main():
     if os.path.exists(key_path):
         builder = builder.config("credentialsFile", key_path)
     spark: SparkSession = builder.getOrCreate()
+    bootstrap = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+
+    if args.output:
+        messages = (
+            spark.read.format("kafka").option("kafka.bootstrap.servers", bootstrap)
+            .option("subscribe", "aviation.flights").load()
+        )
+        print(f"{save_to_folder(messages, args.output)} US domestic flights in {args.output}")
+        spark.stop()
+        return
 
     # Read from Kafka
     df = (
         spark.readStream.format("kafka")
-        .option("kafka.bootstrap.servers", os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"))
+        .option("kafka.bootstrap.servers", bootstrap)
         .option("subscribe", "aviation.flights")
         .option("failOnDataLoss", "false")
         .load()
     )
 
-    # ingested_at lets the serving layer pick the latest state of each flight
-    processed_df = parse_events(df)
-
+    # ingested_at lets the serving layer pick the latest state of each flight.
     # The project covers US domestic flights only
-    processed_df = keep_us_domestic(processed_df, load_us_airports())
-
-    # Flatten nested fields (Example: Departure Airport)
-    final_df = processed_df.withColumn("dept_airport", col("departure.airport"))
+    final_df = flight_rows(df)
 
     # Start the stream
     print("Starting the stream...")
