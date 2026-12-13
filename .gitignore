@@ -23,3 +23,8 @@ Results
 /out/
 .pytest_cache/
 /looker/data/
+
+# local notes: docs (files already tracked stay tracked), Claude Code
+/docs/
+/.claude/
+/CLAUDE.md
