@@ -89,8 +89,16 @@ class FakeProducer:
         self.key = key
         return self
 
+    def refused(self):
+        return self.fail or self.key in self.refuse
+
+    def add_callback(self, callback):
+        if not self.refused():
+            callback("metadata")
+        return self
+
     def add_errback(self, errback):
-        if self.fail or self.key in self.refuse:
+        if self.refused():
             errback(RuntimeError("broker down"))
         return self
 
@@ -140,8 +148,43 @@ def test_a_refused_item_holds_back_the_snapshot():
     # a snapshot that lists an item Kafka refused would make a restarted poller skip that item for good
     producer = FakeProducer(refuse={"SFO"})
     state = faa_poller.poll_once(fake_get(SAMPLE), producer, "aviation.faa", state=None, now=NOW)
-    assert state is None
+    assert len(state.ids) == 8  # the 8 stored items, not the refused one
     assert faa_poller.SNAPSHOT not in [k for _, k, _ in producer.sent]
+
+
+def test_items_stored_before_a_refused_snapshot_keep_their_ids_at_the_next_update():
+    # the snapshot is refused but every item is in the topic: the next poll comes under a newer
+    # Update_Time, and must not send those items again under new ids
+    producer = FakeProducer(refuse={faa_poller.SNAPSHOT})
+    state = faa_poller.poll_once(fake_get(SAMPLE), producer, "aviation.faa", state=None, now=NOW)
+    first = [v["event_id"] for _, k, v in producer.sent if k != faa_poller.SNAPSHOT]
+    assert len(first) == 9 and state.ids == frozenset(first)
+    newer = SAMPLE.replace("Fri Dec 11 03:53:17 2026 GMT", "Fri Dec 11 03:57:53 2026 GMT")
+    producer.refuse = set()
+    producer.sent = []
+    state = faa_poller.poll_once(fake_get(newer), producer, "aviation.faa", state=state, now=NOW)
+    assert [k for _, k, _ in producer.sent] == [faa_poller.SNAPSHOT]
+    assert sorted(producer.sent[0][2]["ids"]) == sorted(first) and state.ids == frozenset(first)
+
+
+def test_after_a_refused_item_only_that_item_goes_again():
+    producer = FakeProducer(refuse={"SFO"})
+    state = faa_poller.poll_once(fake_get(SAMPLE), producer, "aviation.faa", state=None, now=NOW)
+    stored = {v["event_id"] for _, k, v in producer.sent if k not in ("SFO", faa_poller.SNAPSHOT)}
+    assert state.ids == frozenset(stored)
+    producer.refuse, producer.sent = set(), []
+    state = faa_poller.poll_once(fake_get(SAMPLE), producer, "aviation.faa", state=state, now=NOW)
+    assert [k for _, k, _ in producer.sent] == ["SFO", faa_poller.SNAPSHOT]
+    assert state.update_time == UPDATED
+
+
+def test_last_state_refuses_a_range_it_could_not_read():
+    class Silent(FakeConsumer):
+        def poll(self, timeout_ms=0):
+            return {}
+
+    with pytest.raises(RuntimeError, match="could not be read"):
+        faa_poller.last_state(Silent([{"event_type": "faa_status", "event_id": "x"}]), "aviation.faa")
 
 
 def test_an_older_update_time_is_ignored():
@@ -165,3 +208,98 @@ def test_entity_tricks_are_refused():
             "<AIRPORT_STATUS_INFORMATION><Update_Time>&b;</Update_Time></AIRPORT_STATUS_INFORMATION>")
     with pytest.raises(ValueError):
         faa_poller.parse_status(bomb)
+
+
+def test_an_item_that_ends_and_comes_back_gets_a_new_id():
+    # same content again later (e.g. a second ground stop with the same text): downstream dedupe on
+    # event_id must not drop the second occurrence
+    updated, items = faa_poller.parse_status(SAMPLE)
+    first = faa_poller.messages(updated, items, polled_at=NOW, known=frozenset())
+    gone = faa_poller.messages(updated + dt.timedelta(minutes=5), items[1:], polled_at=NOW,
+                               known=frozenset(first[-1][1]["ids"]))
+    back = faa_poller.messages(updated + dt.timedelta(minutes=10), items, polled_at=NOW,
+                               known=frozenset(gone[-1][1]["ids"]))
+    assert [k for k, _ in back] == ["SFO", faa_poller.SNAPSHOT]
+    assert back[0][1]["event_id"] != first[0][1]["event_id"]
+    assert back[0][1]["event_id"].endswith("@" + (updated + dt.timedelta(minutes=10)).isoformat())
+
+
+def test_ids_of_the_first_version_still_match():
+    # snapshots written before ids had a time part: the bare digest
+    updated, items = faa_poller.parse_status(SAMPLE)
+    first = faa_poller.messages(updated, items, polled_at=NOW, known=frozenset())
+    bare = frozenset(i.split("@")[0] for i in first[-1][1]["ids"])
+    later = faa_poller.messages(updated + dt.timedelta(minutes=5), items, polled_at=NOW, known=bare)
+    assert [k for k, _ in later] == [faa_poller.SNAPSHOT]
+
+
+class Record:
+    def __init__(self, offset, value):
+        self.offset, self.value = offset, json.dumps(value).encode()
+
+
+class FakeConsumer:
+    """One partition, read back the way kafka-python does, two records per poll."""
+
+    def __init__(self, values):
+        self.values = values
+
+    def partitions_for_topic(self, topic):
+        return {0}
+
+    def assign(self, tps):
+        self.tp = tps[0]
+
+    def beginning_offsets(self, tps):
+        return {tp: 0 for tp in tps}
+
+    def end_offsets(self, tps):
+        return {tp: len(self.values) for tp in tps}
+
+    def seek(self, tp, offset):
+        self.pos = offset
+
+    def position(self, tp):
+        return self.pos
+
+    def poll(self, timeout_ms=0):
+        batch = [Record(o, self.values[o]) for o in range(self.pos, min(self.pos + 2, len(self.values)))]
+        self.pos += len(batch)
+        return {self.tp: batch} if batch else {}
+
+
+def test_the_state_after_a_crash_between_items_and_snapshot_knows_those_items():
+    updated, items = faa_poller.parse_status(SAMPLE)
+    first = faa_poller.messages(updated, items[:3], polled_at=NOW, known=frozenset())
+    later = faa_poller.messages(updated + dt.timedelta(minutes=5), items, polled_at=NOW,
+                                known=frozenset(first[-1][1]["ids"]))
+    # the second update's items went out, its snapshot did not
+    log = [v for _, v in first] + [v for _, v in later[:-1]]
+    state = faa_poller.last_state(FakeConsumer(log), "aviation.faa", chunk=3)
+    assert state.update_time == UPDATED
+    assert state.ids == frozenset(first[-1][1]["ids"]) | {v["event_id"] for _, v in later[:-1]}
+    # so the next update sends only its snapshot
+    again = faa_poller.messages(updated + dt.timedelta(minutes=10), items, polled_at=NOW, known=state.ids)
+    assert [k for k, _ in again] == [faa_poller.SNAPSHOT]
+
+
+def test_no_snapshot_in_the_topic_is_no_state():
+    assert faa_poller.last_state(FakeConsumer([]), "aviation.faa") is None
+
+
+def test_items_of_the_first_update_without_its_snapshot_keep_their_ids_after_a_restart():
+    # the first update ever was cut before its snapshot: a restart must not send those items again
+    # under the next Update_Time's ids (the same as kept() does while the poller runs)
+    state = faa_poller.last_state(FakeConsumer([{"event_type": "faa_status", "event_id": "x@t"}]), "aviation.faa")
+    assert state.ids == frozenset({"x@t"}) and state.update_time.year == 1
+
+
+class TimingOutProducer(FakeProducer):
+    def send(self, topic, key, value):
+        raise TimeoutError("KafkaTimeoutError: Failed to update metadata after 60.0 secs")
+
+
+def test_kafka_out_of_reach_keeps_the_poller_alive():
+    # kafka-python raises from send() when it cannot reach any broker: retry next poll, no crash
+    state = faa_poller.poll_once(fake_get(SAMPLE), TimingOutProducer(), "aviation.faa", state=None, now=NOW)
+    assert state is None

@@ -8,14 +8,16 @@ few minutes even when nothing changed (seen 2026-12-11: four updates in 15 minut
 so a new Update_Time alone is no news. Each poll with a new Update_Time publishes:
 - one message per item not published before (a ground delay program, an airport closure, a ground
   stop, ...), keyed by airport, with the item's own XML in raw_xml. Its event_id is a digest of its
-  content, so an item that stays in force keeps its id and goes out once;
+  content and the Update_Time it first appeared at: an item that stays in force keeps its id and goes
+  out once; the same content back after it ended is a new item with a new id;
 - one `snapshot` message: the ids of every item in force, so a reader knows the current set (an item
   missing from it has ended) and can tell "nothing reported" from "no poller".
 Items are read by structure (Delay_type -> Name, *_List -> items), not by tag name, because the
 published DTD is gone: a kind of item never seen before is kept and logged, never a crash.
 
 Delivery is at-least-once: after a restart the poller takes its state back from the last snapshot in
-the topic; a message repeated by a crash between an item and its snapshot has the same event_id.
+the topic and the items sent after it (a crash between the items and their snapshot), so those are
+not sent again. Kafka out of reach is retried at the next poll, like the FAA out of reach.
 """
 import argparse
 import collections
@@ -87,17 +89,27 @@ def parse_status(text):
     return updated, items
 
 
+def content_id(event_id):
+    """The part of an event_id that comes from the item's content: before '@' (ids of the first
+    version have no '@' and are all content)."""
+    return event_id.split("@", 1)[0]
+
+
 def messages(updated, items, polled_at, known):
-    """(key, value) pairs for one Update_Time: the items whose id is not in `known`, then the snapshot."""
+    """(key, value) pairs for one Update_Time: the items not in `known` (ids published and maybe still
+    in force), then the snapshot. An item in `known` keeps the id it was published with."""
     when = updated.isoformat()
+    published = {content_id(i): i for i in known}
     out, seen, ids = [], {}, []
     for item in items:
         digest = hashlib.sha1(f"{item['category']}|{item['raw_xml']}".encode()).hexdigest()[:16]
         seen[digest] = seen.get(digest, 0) + 1
-        event_id = digest + (f"#{seen[digest]}" if seen[digest] > 1 else "")
-        ids.append(event_id)
-        if event_id in known:
+        content = digest + (f"#{seen[digest]}" if seen[digest] > 1 else "")
+        if content in published:
+            ids.append(published[content])
             continue
+        event_id = f"{content}@{when}"
+        ids.append(event_id)
         value = {"source": SOURCE, "event_type": "faa_status", "update_time": when,
                  "polled_at": polled_at.isoformat(), **item, "event_id": event_id}
         out.append((item["airport"] or item["category"], value))
@@ -112,6 +124,17 @@ def state_of(value):
     if value.get("event_type") != "snapshot" or "ids" not in value:
         return None
     return State(dt.datetime.fromisoformat(value["update_time"]), frozenset(value["ids"]))
+
+
+def kept(state, acked):
+    """The State to go on from after a failed send: the last one published, plus the items Kafka
+    stored this time (not the snapshot). Its Update_Time stays, so the next poll tries again."""
+    items = frozenset(i for i in acked if not i.endswith("|snapshot"))
+    if not items:
+        return state
+    if state is None:
+        return State(dt.datetime.min.replace(tzinfo=dt.timezone.utc), items)
+    return State(state.update_time, state.ids | items)
 
 
 def poll_once(get, producer, topic, state, now):
@@ -133,40 +156,66 @@ def poll_once(get, producer, topic, state, now):
         return state
     out = messages(updated, items, now, state.ids if state else frozenset())
     # The items first and the snapshot only once they are all written: a restarted poller trusts the
-    # snapshot's ids, so a snapshot listing a refused item would hide that item for good. A crash
-    # between the two only sends the items again, under the same event_id.
+    # snapshot's ids, so a snapshot listing a refused item would hide that item for good. After a
+    # failure the items Kafka did store join the state, so the next poll (under a newer Update_Time)
+    # does not send them again under a new id; a restart finds them after the last snapshot.
+    acked = []
     for batch in (out[:-1], out[-1:]):
         refused = []
-        for key, value in batch:
-            producer.send(topic, key=key, value=value).add_errback(refused.append)
-        producer.flush()
+        try:
+            for key, value in batch:
+                future = producer.send(topic, key=key, value=value)
+                future.add_callback(lambda _, event_id=value["event_id"]: acked.append(event_id))
+                future.add_errback(refused.append)
+            producer.flush()
+        except Exception as e:  # e.g. KafkaTimeoutError from send() when no broker answers for 60 s
+            logger.error("Kafka out of reach (%s) for %s; trying again next poll", type(e).__name__, updated)
+            return kept(state, acked)
         if refused:
             logger.error("Kafka refused %d message(s) for %s; sending them again next poll", len(refused), updated)
-            return state
+            return kept(state, acked)
     snapshot = out[-1][1]
     logger.info("FAA status of %s: %d item(s) in force, %d new", snapshot["update_time"], snapshot["items"], snapshot["new"])
     return state_of(snapshot)
 
 
-def last_state(consumer, topic):
-    """The State of the newest snapshot at the end of the topic, or None (then everything goes again)."""
+def last_state(consumer, topic, chunk=500):
+    """The State to start from: the newest snapshot in the topic, plus the ids of the items sent after
+    it (a poller stopped between the items of an update and its snapshot). None without a snapshot:
+    then everything goes again. Reads back from the end, `chunk` offsets at a time."""
     from kafka import TopicPartition
 
     newest = None
     for p in sorted(consumer.partitions_for_topic(topic) or ()):
         tp = TopicPartition(topic, p)
         consumer.assign([tp])
-        first, end = consumer.beginning_offsets([tp])[tp], consumer.end_offsets([tp])[tp]
-        if end <= first:
-            continue
-        consumer.seek(tp, end - 1)
-        for _ in range(10):
-            records = consumer.poll(timeout_ms=1000).get(tp, [])
-            if records:
-                state = state_of(json.loads(records[-1].value))
-                if state and (newest is None or state.update_time > newest.update_time):
-                    newest = state
-                break
+        first, high = consumer.beginning_offsets([tp])[tp], consumer.end_offsets([tp])[tp]
+        found, after = None, []
+        while high > first and found is None:
+            low = max(first, high - chunk)
+            consumer.seek(tp, low)
+            values, idle = [], 0
+            while consumer.position(tp) < high and idle < 10:
+                batch = consumer.poll(timeout_ms=1000).get(tp, [])
+                idle = 0 if batch else idle + 1
+                values += [json.loads(r.value) for r in batch if r.offset < high]
+            if consumer.position(tp) < high:  # skipping it could hide the newest snapshot
+                raise RuntimeError(f"{topic}[{p}]: offsets {consumer.position(tp)}..{high - 1} could not be read")
+            for i in range(len(values) - 1, -1, -1):  # the last snapshot of this chunk
+                found = state_of(values[i])
+                if found:
+                    after = values[i + 1:] + after
+                    break
+            else:
+                after = values + after
+            high = low
+        sent_after = {v["event_id"] for v in after if v.get("event_id") and v.get("event_type") != "snapshot"}
+        if found:
+            found = State(found.update_time, found.ids | sent_after)
+        elif sent_after:  # items of the first update, stopped before its snapshot: keep their ids too
+            found = State(dt.datetime.min.replace(tzinfo=dt.timezone.utc), frozenset(sent_after))
+        if found and (newest is None or found.update_time > newest.update_time):
+            newest = found
     return newest
 
 
