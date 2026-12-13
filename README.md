@@ -101,6 +101,7 @@ uv run python -m batch.ingest_history --output out/history
 bash k8s/cluster.sh up out/history out/cluster
 bash k8s/topics.sh describe                              # partitions, replicas, in-sync copies
 bash k8s/cluster.sh doctor     # after a reboot of this machine: inotify limits, crashing system pods
+bash k8s/cluster.sh clock      # doctor says when: the host clock was ahead and went back (TLS "not yet valid")
 
 # 3. Batch measurements, then the batch layer
 bash k8s/benchmark.sh

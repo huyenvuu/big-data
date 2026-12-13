@@ -10,7 +10,7 @@ REPO = Path(__file__).resolve().parents[1]
 DEFAULT_PORTS = {30080: 8080, 30081: 8081, 31808: 18080, 30870: 9870}
 
 
-def run(tmp_path, *args, up=(), drivers="", ports=None):
+def run(tmp_path, *args, up=(), drivers="", ports=None, other=()):
     """Run ui.sh; the ports in `up` answer HTTP, and so does 8081 once kafka-ui is scaled to 1.
     kubectl lists `drivers` as running driver pods; docker maps node ports to `ports` on the host."""
     bin_dir = tmp_path / "bin"
@@ -18,12 +18,19 @@ def run(tmp_path, *args, up=(), drivers="", ports=None):
     log = tmp_path / "calls.log"
     for port in up:
         (tmp_path / f"up-{port}").touch()
+    for port in other:
+        (tmp_path / f"up-{port}").touch()
+        (tmp_path / f"other-{port}").touch()
     mapping = " ".join(f"{node}/tcp) echo 127.0.0.1:{host};;" for node, host in (DEFAULT_PORTS if ports is None else ports).items())
     fakes = {
         "docker": f'case "$3" in {mapping} *) exit 1;; esac',
         # the URL is the last argument
+        # a port in `up` answers; the Spark REST API answers with an application, unless `other-<port>`
+        # says another program holds the port
         "curl": f'for url; do :; done; port=${{url##*:}}; port=${{port%%/*}}; '
-                f'[ -e {tmp_path}/up-$port ] && printf 200 || {{ printf 000; exit 7; }}',
+                f'[ -e {tmp_path}/up-$port ] || {{ printf 000; exit 7; }}; '
+                f'case "$url" in */api/v1/applications) [ -e {tmp_path}/other-$port ] && printf "<html>" '
+                f'|| printf \'[{{"id": "spark-1"}}]\';; *) printf 200;; esac',
         "kubectl": f'echo "kubectl $*" >> {log}; case "$*" in *"get pods"*) printf "%s" "{drivers}";; '
                    f'*"kafka-ui --replicas=1"*) touch {tmp_path}/up-8081;; '
                    f'*port-forward*) touch {tmp_path}/up-4040;; esac',
@@ -128,3 +135,23 @@ def test_open_without_names_succeeds_when_the_last_ui_is_off(tmp_path):
     result, calls = run(tmp_path, "open", up=(8080,))
     assert result.returncode == 0, result.stderr
     assert "open http://127.0.0.1:8080" in calls
+
+
+def test_another_program_on_4040_is_not_the_spark_ui(tmp_path):
+    # seen on the demo host: other stacks run on the same machine; 4040 answering is not enough
+    result, _ = run(tmp_path, other=(4040,))
+    spark = next(line for line in result.stdout.splitlines() if line.startswith("spark"))
+    assert "up" not in spark.split()[1] and "another program" in spark
+
+
+def test_open_spark_refuses_a_port_another_program_holds(tmp_path):
+    result, calls = run(tmp_path, "open", "spark", drivers="pod/live-driver", other=(4040,))
+    assert result.returncode == 1
+    assert "4040" in result.stderr and "another program" in result.stderr
+    assert "port-forward" not in calls and "open http" not in calls
+
+
+def test_a_running_spark_ui_is_up(tmp_path):
+    result, _ = run(tmp_path, up=(4040,))
+    spark = next(line for line in result.stdout.splitlines() if line.startswith("spark"))
+    assert spark.split()[1] == "up"

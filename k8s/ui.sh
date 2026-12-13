@@ -44,8 +44,15 @@ host_port() {
   esac
 }
 url() { local port; port="$(host_port "$1")"; echo "http://127.0.0.1:${port:-?}"; }
-answers() { # nothing answers a node port that no cluster maps
+listening() { # something answers HTTP on the UI's port; nothing answers a node port no cluster maps
   [ -n "$(host_port "$1")" ] && curl -s -o /dev/null -m 2 -w '%{http_code}' "$(url "$1")" >/dev/null 2>&1
+}
+answers() { # 4040 is Spark's default, so other programs on this machine may hold it: ask Spark's REST API
+  listening "$1" || return 1
+  [ "$1" != spark ] || curl -s -m 2 "$(url spark)/api/v1/applications" 2>/dev/null | grep -q '"id"'
+}
+taken() { # the port answers, but not as the UI: a port-forward to it would fail
+  ! answers "$1" && listening "$1"
 }
 
 wait_for() {
@@ -60,6 +67,8 @@ list() {
   for name in $(names); do
     if answers "$name"; then
       printf '%-10s up    %-24s %s\n' "$name" "$(url "$name")" "$(field "$name" 3)"
+    elif taken "$name"; then
+      printf '%-10s taken %-24s another program answers there, not %s\n' "$name" "$(url "$name")" "$name"
     else
       printf '%-10s off   %-24s start: %s\n' "$name" "$(url "$name")" "$(field "$name" 4)"
     fi
@@ -92,6 +101,10 @@ start_spark() { # a port-forward to the newest running driver, preferring the de
   fi
   mkdir -p "$STATE"
   stop_forward
+  if taken spark; then
+    echo "port 4040 is held by another program (not a Spark UI): stop it, then: bash k8s/ui.sh open spark" >&2
+    exit 1
+  fi
   "${KUBECTL[@]}" port-forward --address 127.0.0.1 "$driver" 4040:4040 >"$STATE/spark.log" 2>&1 &
   echo $! >"$STATE/spark.pid"
   echo "spark: port-forward to $driver (log $STATE/spark.log)"

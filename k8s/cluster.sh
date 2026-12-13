@@ -5,6 +5,8 @@
 #   bash k8s/cluster.sh image      rebuild the Spark image after a code change
 #   bash k8s/cluster.sh down       delete the cluster (the shared folder is kept)
 #   bash k8s/cluster.sh doctor     after a reboot: host inotify limits, system pods that crash
+#   bash k8s/cluster.sh clock      after the host clock was ahead and went back: new API server
+#                                  certificate, fresh pods and tokens (doctor says when)
 #
 # A web UI port already taken on this machine stops `up`; move it with AERO_PORT_<port>, for
 # example AERO_PORT_9870=9871 when another HDFS already serves 9870.
@@ -20,6 +22,8 @@ export MSYS_NO_PATHCONV=1
 
 KIND="${KIND:-kind}"
 KUBECTL=(kubectl --context kind-aero)
+# shellcheck source=k8s/images.sh
+source k8s/images.sh
 METRICS_SERVER_VERSION=v0.9.1
 
 host_path() { # the form Docker expects, also from Git Bash
@@ -30,9 +34,27 @@ workers() { # the worker nodes, comma-separated
   "$KIND" get nodes --name aero | grep worker | paste -sd, -
 }
 
-image() { # only the workers run pods, so the control plane does not need a copy
+# Only the workers run pods, so the control plane does not need a copy (load_image: k8s/images.sh)
+image() {
   docker build -f k8s/spark.Dockerfile -t aero-spark:latest .
-  "$KIND" load docker-image aero-spark:latest --name aero --nodes "$(workers)"
+  local first before
+  first="$(workers | cut -d, -f1)"
+  before="$(node_image "$first" aero-spark:latest)"
+  # shellcheck disable=SC2046 # one argument per worker
+  load_image aero-spark:latest $(workers | tr , ' ')
+  IMAGE_CHANGED=1
+  [ -n "$before" ] && [ "$before" = "$(node_image "$first" aero-spark:latest)" ] && IMAGE_CHANGED=0
+  return 0
+}
+
+# The pods that run the image all the time. A replay or the stream demo may be running in spark-client
+# (stream-demo.sh): a restart would kill it, so only a new image restarts them.
+restart_clients() {
+  if [ "${IMAGE_CHANGED:-1}" = 0 ]; then
+    echo "aero-spark unchanged: spark-client and history-server keep running"
+    return
+  fi
+  "${KUBECTL[@]}" -n aero rollout restart deployment spark-client history-server
 }
 
 inotify_check() { # many pods on one kernel run out of inotify instances: pods then crash on start
@@ -51,21 +73,66 @@ inotify_check() { # many pods on one kernel run out of inotify instances: pods t
 
 # After a reboot Docker starts the nodes again without `up`, so nothing checks the host: this does
 doctor() {
-  local status=0 pods crashing
+  local status=0 pods crashing errors
+  errors="$(mktemp)"
   inotify_check || status=1
-  if pods="$("${KUBECTL[@]}" -n kube-system get pods --no-headers 2>/dev/null)"; then
-    crashing="$(awk '$3 != "Running" && $3 != "Completed"' <<<"$pods")"
+  if pods="$("${KUBECTL[@]}" -n kube-system get pods --no-headers 2>"$errors")"; then
+    # not running, or running but not ready (READY a/b with a < b)
+    crashing="$(awk '{ split($2, r, "/") } $3 != "Completed" && ($3 != "Running" || r[1] != r[2])' <<<"$pods")"
     if [ -n "$crashing" ]; then
       printf 'System pods not running:\n%s\n' "$crashing" >&2
       echo "Once the cause is fixed: kubectl --context kind-aero -n kube-system delete pod -l k8s-app=kube-proxy" >&2
       status=1
     fi
+  elif grep -q "not yet valid" "$errors"; then
+    echo "The API server certificate starts later than the host clock: kind made it while the clock was" >&2
+    echo "ahead. Once the clock is right (timedatectl): bash k8s/cluster.sh clock" >&2
+    status=1
   else
     echo "No cluster answers (kind-aero): bash k8s/cluster.sh up ..." >&2
     status=1
   fi
+  rm -f "$errors"
   [ "$status" = 0 ] && echo "Host limits and system pods look fine"
   return "$status"
+}
+
+cert_from_future() { # kind renews this certificate when a node restarts, with the clock of that moment
+  docker exec aero-control-plane sh -c 'notBefore="$(openssl x509 -noout -startdate -in /etc/kubernetes/pki/apiserver.crt | cut -d= -f2)"
+    [ "$(date -d "$notBefore" +%s)" -gt "$(date +%s)" ]'
+}
+
+# Seen 2026-12-13: the nodes restarted while the host clock was ~3 h ahead, then the clock went back.
+# kubectl refused the API server certificate; containers stamped with the future time looked newest to
+# the kubelets, which kept creating them again; ServiceAccount tokens issued then were refused, so
+# CoreDNS lost the API and the brokers could not resolve each other. Volumes and data are kept.
+clock() {
+  if cert_from_future; then
+    echo "The API server certificate starts in the future: making a new one"
+    docker exec aero-control-plane sh -c 'cd /etc/kubernetes/pki && mv apiserver.crt apiserver.crt.future &&
+      mv apiserver.key apiserver.key.future && kubeadm init phase certs apiserver --config /kind/kubeadm.conf >/dev/null &&
+      crictl ps --name kube-apiserver -q | xargs -r crictl stop >/dev/null'
+  fi
+  local node
+  # A container started in the future never gets its readiness probe run. The control plane's own
+  # (static pods) are stopped here; every other pod is deleted below. Exited containers go, else the
+  # kubelet takes the future-stamped one for the newest and backs off.
+  for node in $("$KIND" get nodes --name aero); do
+    docker exec "$node" sh -c 'crictl ps -q --name "^(etcd|kube-apiserver|kube-scheduler|kube-controller-manager)$" |
+      xargs -r crictl stop >/dev/null
+      ids="$(crictl ps -a --state exited -q)"; [ -z "$ids" ] || crictl rm $ids >/dev/null
+      systemctl restart kubelet'
+  done
+  for _ in $(seq 60); do "${KUBECTL[@]}" get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
+  "${KUBECTL[@]}" -n kube-system rollout restart deployment coredns
+  "${KUBECTL[@]}" -n kube-system rollout restart deployment metrics-server 2>/dev/null || true
+  "${KUBECTL[@]}" -n local-path-storage rollout restart deployment local-path-provisioner
+  "${KUBECTL[@]}" -n kube-system rollout restart daemonset kube-proxy kindnet
+  "${KUBECTL[@]}" -n kube-system rollout status deployment coredns --timeout=180s
+  # every pod of ours: new tokens, and status the kubelets report again (a running stream stops too)
+  "${KUBECTL[@]}" -n aero delete pod --all --wait=false
+  "${KUBECTL[@]}" -n airflow delete pod --all --wait=false
+  echo "Pods are starting again; check with: bash k8s/cluster.sh doctor and kubectl -n aero get pods"
 }
 
 host_ports() { # rewrite the hostPort of each UI from AERO_PORT_<port>; fail on a taken port
@@ -142,7 +209,9 @@ up() {
   metrics_server
 
   "${KUBECTL[@]}" apply -f k8s/base.yaml -f k8s/kafka.yaml
-  "${KUBECTL[@]}" -n aero rollout restart deployment spark-client history-server
+  # replaced by the narrower spark-driver Role (2026-12-13): a binding's role cannot be changed in place
+  "${KUBECTL[@]}" delete rolebinding spark-edit --ignore-not-found >/dev/null
+  restart_clients
   "${KUBECTL[@]}" -n aero rollout status deployment spark-client --timeout=180s
   "${KUBECTL[@]}" -n aero rollout status deployment history-server --timeout=180s
   "${KUBECTL[@]}" -n aero rollout status statefulset kafka --timeout=300s
@@ -153,8 +222,9 @@ up() {
 
 case "${1:-}" in
   up) shift; up "$@" ;;
-  image) image; "${KUBECTL[@]}" -n aero rollout restart deployment spark-client history-server ;;
+  image) image; restart_clients ;;
   doctor) doctor ;;
+  clock) clock ;;
   down) "$KIND" delete cluster --name aero ;;
-  *) sed -n 2,10p "$0"; exit 1 ;;
+  *) sed -n 2,12p "$0"; exit 1 ;;
 esac
