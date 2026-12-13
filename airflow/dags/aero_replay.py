@@ -1,9 +1,11 @@
 """Replay BTS days into Kafka (aviation.replay), as the speed layer's source.
 
 Manual: Trigger DAG w/ config. A retry resumes after the last day closed on every partition
-(streaming/replay.py), so killing the pod mid-run loses nothing; it sends again every day not yet
-closed on every partition (E5: a run killed before its first close repeated 61,242 messages), which
-the stream job drops as duplicates within its watermark.
+(streaming/replay.py) and skips every message the topic already holds of a day a partition has not
+closed. Killed before any close (E5b, 60,000 of 121,115 sent) it repeated none, where E5 repeated
+61,242; killed after two days had closed (E5c, 130,000 of 192,283) it repeated none, where the code
+before it repeated 38,275. The audit fails the run on a repeated id or close, a message after its
+day's close, or a topic that grew by other than what the last attempt sent.
 """
 import datetime as dt
 
@@ -36,5 +38,6 @@ with DAG(
     replay = job("replay", jobs.python_command("streaming.replay", jobs.replay_args()),
                  avoid_zone="zone-c", execution_timeout=dt.timedelta(hours=6))
     audit = job("audit", jobs.python_command("benchmarks.kafka.audit", [
-        "--bootstrap", jobs.BOOTSTRAP, "--progress", "/shared/stream/replay.json", "--strict"]))
+        "--bootstrap", jobs.BOOTSTRAP, "--progress", "/shared/stream/replay.json", "--strict"]),
+        execution_timeout=dt.timedelta(minutes=30))  # a hung read must not hold max_active_runs
     replay >> audit

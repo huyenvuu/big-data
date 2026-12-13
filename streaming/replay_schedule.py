@@ -8,6 +8,12 @@ from typing import NamedTuple
 
 from streaming.replay_events import day_closed
 
+# A message of day X never goes out before day X - CLOSE_LAG_DAYS is closed, so a resumed run finds
+# every message of the days a partition has not closed after the close of CLOSE_LAG_DAYS - 1 days
+# before its last one (replay.read_tail). On the holdout the latest final event comes 3,511 minutes
+# after its day ends (K1), well inside the 4 days.
+CLOSE_LAG_DAYS = 4
+
 
 class Delivery(NamedTuple):
     at: dt.datetime
@@ -65,7 +71,19 @@ def merge_days(days, load, horizon):
         yield heapq.heappop(heap)[2]
 
 
-def with_closes(deliveries, counts, partitions, already=None, partition_of=None):
+def check_close_lag(day, deliveries, horizon):
+    """Refuse a day whose last delivery comes so late that the next days' messages would go out
+    before it closes by more than with_closes allows (see CLOSE_LAG_DAYS)."""
+    if not deliveries:
+        return
+    latest = max(d.at for d in deliveries)
+    limit = dt.datetime.combine(day + dt.timedelta(days=CLOSE_LAG_DAYS), dt.time()) - horizon
+    if latest >= limit:
+        raise ValueError(f"{day}: a message is delivered at {latest}, later than {limit}: a resumed run "
+                         f"would not find what was sent after it (CLOSE_LAG_DAYS = {CLOSE_LAG_DAYS})")
+
+
+def with_closes(deliveries, counts, partitions, already=None, partition_of=None, present=None):
     """Yield (delivery, None, None) per delivery and (None, day_closed message, partition) once
     per day and partition, as soon as a day and every day before it have no message left.
 
@@ -74,6 +92,11 @@ def with_closes(deliveries, counts, partitions, already=None, partition_of=None)
     holds all its messages (they are flushed before the closes), so its messages of that day are
     counted but not sent again, and its close is not repeated. partition_of(key) gives the
     partition the producer puts a key in.
+
+    present: a Counter of the event ids the topic holds after each partition's last close, i.e.
+    messages a killed run handed over before its day closed. Each is counted but not sent again,
+    as many times as the topic holds it (a duplicate sent on purpose keeps its second copy). The
+    Counter is consumed: what is left matched no message of this run.
     """
     left = dict(counts)
     pending = sorted(left)
@@ -103,7 +126,12 @@ def with_closes(deliveries, counts, partitions, already=None, partition_of=None)
             raise ValueError(f"A message of {d.day} comes after day_closed of that day")
         if left[d.day] <= 0:
             raise ValueError(f"{d.day} has more messages than counted")
-        if not (already and done(d.day, partition_of(d.key))):
+        if pending and (d.day - pending[0]).days >= CLOSE_LAG_DAYS:
+            raise ValueError(f"A message of {d.day} comes before {pending[0]} is closed")
+        held = present and present[d.message.get("event_id")] > 0
+        if held:
+            present[d.message["event_id"]] -= 1
+        elif not (already and done(d.day, partition_of(d.key))):
             yield d, None, None
         left[d.day] -= 1
         yield from closes()

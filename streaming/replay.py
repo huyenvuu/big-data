@@ -29,6 +29,8 @@ import logging
 import os
 import signal
 import time
+from collections import Counter
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 import pyarrow as pa
@@ -201,9 +203,13 @@ def send(producer, topic, records, pacer=None, report=None):
     """Send (delivery, None, None) and (None, day_closed message, partition) records.
 
     A flight message goes by its key; a day_closed marker to its own partition. The pacer says
-    how long to wait before each flight message. Raises if Kafka did not accept one of them, so a
-    run never ends quietly with a gap; before a day's closes, the producer is flushed and a refusal
-    raises there, so no day is closed over a hole. Returns the seconds spent.
+    how long to wait before each flight message. Raises at the first message after Kafka refused one
+    (e.g. it expired after delivery_timeout_ms with no in-sync quorum), so a run never ends quietly
+    with a gap; before a day's closes, the producer is flushed and a refusal raises there, so no day
+    is closed over a hole. Messages handed over before the refusal was known can still be stored
+    after the refused one (kafka-python gives the producer a new id when an expired batch had been
+    sent), so a resumed run sends the refused message after newer ones and the stream may drop it as
+    late; the topic still holds every message. Returns the seconds spent.
     """
     started = time.monotonic()
     refused = []
@@ -228,14 +234,15 @@ def send(producer, topic, records, pacer=None, report=None):
                 ahead = pacer.delay(delivery.at, sent, time.monotonic())
                 if ahead > 0.05:
                     time.sleep(ahead)
+            check()
             producer.send(topic, key=delivery.key, value=delivery.message, partition=None).add_errback(refused.append)
             if report and sent % 5000 == 0:
                 report(sent)
             if sent % 20000 == 0:
                 logger.info("%d messages sent", sent)
     finally:
-        # also when stopped: each partition then holds every message handed over, with no
-        # hole a resumed run would fill behind the stream's watermark
+        # also when stopped: each partition then holds every message handed over, so a resumed run
+        # finds them (read_tail) instead of sending them again
         producer.flush()
     check()
     if report:
@@ -243,24 +250,46 @@ def send(producer, topic, records, pacer=None, report=None):
     return time.monotonic() - started
 
 
-def last_closed_days(consumer, topic, chunk=20000):
-    """Read the topic back from its end, `chunk` offsets at a time, until a day_closed marker.
+class Tail(NamedTuple):
+    last_closed: dict  # partition -> last day it closed, None when it has none left
+    ended: bool  # a partition ends with the ZZZ end marker after its last close: a run finished there
+    present: Counter  # event ids of days a partition has not closed: handed over by a run that stopped
+    first_day: object = None  # the earliest day seen in what was read (messages kept in present, closes)
 
-    Returns (the last day each partition has closed, or None when it has none left; whether a
-    partition ends with the ZZZ end marker after its last close, i.e. a run finished there).
+
+def read_tail(consumer, topic, chunk=20000, ids=True):
+    """Read the topic back from its end, `chunk` offsets at a time.
+
+    Without ids, a partition is read back to its last day_closed marker. With ids, it is read
+    further, to the close of a day CLOSE_LAG_DAYS - 1 before that: deliveries are merged over days
+    in time order, so messages of the next days go out before a day's last final event closes it,
+    and with_closes guarantees none goes out before that older close. The ids of every message of
+    a day after the partition's last close come back in `present`. With an idempotent producer a
+    partition keeps the order it was sent in and a batch is stored only if the one before it was:
+    what a killed run left is the start of what it sent (a refused message is the exception, see send).
+
+    Raises if a part of the range could not be read: skipping it would hide a close or an id.
     """
     from kafka import TopicPartition  # kafka-python
 
-    result, ended = {}, False
+    result, ended, present, days_seen = {}, False, Counter(), set()
     for p in sorted(consumer.partitions_for_topic(topic) or ()):
         tp = TopicPartition(topic, p)
         consumer.assign([tp])
         first, high = consumer.beginning_offsets([tp])[tp], consumer.end_offsets([tp])[tp]
-        result[p], closed_at, marker_at = None, -1, -1
-        while high > first and result[p] is None:
+        result[p], closed_at, marker_at, stop_at, seen = None, -1, -1, -1, []
+
+        def far_enough():
+            if result[p] is None:
+                return False
+            if not ids:
+                return True
+            return stop_at >= 0
+
+        while high > first and not far_enough():
             low = max(first, high - chunk)
             consumer.seek(tp, low)
-            idle = 0
+            idle, closes = 0, []
             while consumer.position(tp) < high and idle < 10:
                 batch = consumer.poll(timeout_ms=1000).get(tp, [])
                 idle = 0 if batch else idle + 1
@@ -268,14 +297,36 @@ def last_closed_days(consumer, topic, chunk=20000):
                     if record.offset >= high:
                         continue
                     if record.key == DAY_CLOSED.encode():
-                        day = dt.date.fromisoformat(json.loads(record.value)["day"])
-                        result[p] = max(day, result[p] or day)
-                        closed_at = max(closed_at, record.offset)
+                        closes.append((record.offset, dt.date.fromisoformat(json.loads(record.value)["day"])))
                     elif record.key == MARKER.encode():
                         marker_at = max(marker_at, record.offset)
+                    elif ids:
+                        value = json.loads(record.value)
+                        seen.append((record.offset, value.get("event_id"), value.get("flight_date")))
+            if consumer.position(tp) < high:
+                raise RuntimeError(f"{topic}[{p}]: offsets {consumer.position(tp)}..{high - 1} could not be read")
+            days_seen.update(day.isoformat() for _, day in closes)
+            for offset, day in sorted(closes, reverse=True):  # newest first: closes go out in day order
+                if result[p] is None:
+                    result[p], closed_at = day, offset
+                if day <= result[p] - dt.timedelta(days=replay_schedule.CLOSE_LAG_DAYS - 1):
+                    stop_at = offset
+                    break
             high = low
         ended = ended or marker_at > closed_at
-    return result, ended
+        after = result[p].isoformat() if result[p] else ""
+        kept = [(event_id, day) for offset, event_id, day in seen
+                if offset > stop_at and event_id and (day or "9999") > after]
+        present.update(event_id for event_id, _ in kept)
+        days_seen.update(day for _, day in kept if day)
+    first = dt.date.fromisoformat(min(days_seen)) if days_seen else None
+    return Tail(result, ended, present, first)
+
+
+def last_closed_days(consumer, topic, chunk=20000):
+    """(the last day each partition has closed, or None; whether a run finished), without the ids."""
+    tail = read_tail(consumer, topic, chunk, ids=False)
+    return tail.last_closed, tail.ended
 
 
 def exit_on_sigterm():
@@ -304,19 +355,36 @@ def check_range(start, end):
 
 
 def closing_marker(resume, end, ended):
-    """When the end marker is still owed: days were closed (resume) but no marker followed them.
-    Returns the moment the marker counts from, past the last closed day, or None."""
-    if resume is None or ended:
+    """When the end marker is still owed: the run asked to end at the day every partition has closed
+    (a run stopped between its last close and its marker). Returns the moment the marker counts from,
+    past that day, or None. A request that ends earlier sends none: a killed run that was to go further
+    must stay resumable, and the marker would finish the topic."""
+    if resume is None or ended or end < resume:
         return None
-    return dt.datetime.combine(max(end, resume) + dt.timedelta(days=1), dt.time(12))
+    return dt.datetime.combine(resume + dt.timedelta(days=1), dt.time(12))
 
 
-def effective_start(requested, resume):
-    """The first day to send: the day after the resume point when the topic already has one."""
+def effective_start(requested, resume, first_day=None):
+    """The first day to send: the day after the resume point when the topic already has one.
+    A requested start later than that is refused: the days between would never be replayed, and a
+    consumer of day_closed would wait for them. Without a resume point but with a run in the topic
+    (killed before every partition closed a day), only that run's first day is accepted: an earlier
+    start would put its days behind newer ones (dropped as late, and skipped on a partition that
+    closed a day already), a later one would leave that run's days half sent for good."""
     if resume is None:
+        if first_day is not None and requested != first_day:
+            raise SystemExit(f"--start {requested}: the topic holds a run from {first_day} that has not closed a day "
+                             f"on every partition yet. Use --start {first_day} to finish it, or reset first: "
+                             "bash k8s/demo.sh reset")
         return requested
-    logger.warning("resuming after %s (requested start %s)", resume, requested)
-    return resume + dt.timedelta(days=1)
+    following = resume + dt.timedelta(days=1)
+    if requested > following:
+        raise SystemExit(f"--start {requested} leaves a gap: the topic is closed up to {resume}, so the next run "
+                         f"starts at {following}. Use --start {following} or earlier, or reset first: "
+                         "bash k8s/demo.sh reset")
+    if requested < following:
+        logger.warning("resuming after %s (requested start %s)", resume, requested)
+    return following
 
 
 def main():
@@ -355,11 +423,11 @@ def main():
     )
     partitions = sorted(producer.partitions_for(args.topic))
     consumer = KafkaConsumer(bootstrap_servers=servers, group_id=None, enable_auto_commit=False)
-    last_closed, ended = last_closed_days(consumer, args.topic)
+    last_closed, ended, present, first_day = read_tail(consumer, args.topic)
     end = args.end or args.start
     check_range(args.start, end)
     resume = replay_schedule.resume_day(last_closed)
-    days = days_between(effective_start(args.start, resume), end)
+    days = days_between(effective_start(args.start, resume, first_day), end)
     if days and ended:
         # the end marker moved the stream's watermark 48 h past the last day: the new days would be dropped
         raise SystemExit(f"{args.topic} ends with a finished run (end marker {MARKER}): the streaming job would "
@@ -367,8 +435,19 @@ def main():
     if not days:
         logger.info("Nothing left to replay: every day up to %s is closed on every partition", end)
         after = closing_marker(resume, end, ended)
-        if after and not args.no_marker:  # a run stopped between its last close and its marker
+        owed = bool(after) and not args.no_marker  # a run stopped between its last close and its marker
+        if owed and present:
+            logger.warning("No end marker: the topic holds %d message(s) of days after %s; run again with a later "
+                           "--end to finish them", sum(present.values()), end)
+            owed = False
+        before = end_offsets(consumer, args.topic)
+        if owed:
             send(producer, args.topic, [(Delivery(after, None, MARKER, marker(after)), None, None)])
+        if args.progress:  # the audit compares the topic with the last attempt: this one sent at most the marker
+            progress_file(args.progress, 0, 0, {"topic": args.topic, "start": None, "end": end, "marker": owed,
+                                                "duplicate_fraction": args.duplicate_fraction,
+                                                "offsets_before": before})(
+                0, offsets_after=end_offsets(consumer, args.topic), closes_sent=0, marker_sent=owed)
         return
 
     faults = {"late_fraction": args.late_fraction, "late_minutes": args.late_minutes,
@@ -377,10 +456,13 @@ def main():
     def load(day):
         return replay_schedule.day_deliveries(day_events(args.master, day), day, **faults)
 
+    horizon = dt.timedelta(minutes=args.late_minutes + 120)
     counts, flights, clamped = {}, 0, 0
     for day in days:
         events, moved = read_day(args.master, day)
-        counts[day] = len(replay_schedule.day_deliveries(events, day, **faults))
+        planned = replay_schedule.day_deliveries(events, day, **faults)
+        replay_schedule.check_close_lag(day, planned, horizon)
+        counts[day] = len(planned)
         flights += sum("bts" in e.message for e in events)
         clamped += moved
     messages = sum(counts.values())
@@ -389,19 +471,30 @@ def main():
     logger.info("Replaying %d flights (%s to %s) as %d messages to %s, %d final events clamped",
                 flights, days[0], end, messages, args.topic, clamped)
 
-    last = [None]
+    if present:
+        logger.info("%d message(s) after the last day_closed are in the topic already: not sent again",
+                    sum(present.values()))
+    last, sent, closes = [None], [0], [0]
 
-    def tracked(records):
+    def timed(deliveries):  # every delivery, also one the topic holds: the marker counts from the last
+        for d in deliveries:
+            last[0] = d.at
+            yield d
+
+    def tracked(records):  # what goes to Kafka: the audit checks the topic grew by exactly this
         for record in records:
             if record[0] is not None:
-                last[0] = record[0].at
+                sent[0] += 1
+            else:
+                closes[0] += 1
             yield record
 
-    horizon = dt.timedelta(minutes=args.late_minutes + 120)
-    deliveries = replay_schedule.merge_days(days, load, horizon)
+    deliveries = timed(replay_schedule.merge_days(days, load, horizon))
     # a run killed between the closes of a day left some partitions closed for it: skip those
+    # and the messages it handed over before its day closed: not again either
     records = tracked(replay_schedule.with_closes(deliveries, counts, partitions, already=last_closed,
-                                                  partition_of=key_partitioner(producer, partitions)))
+                                                  partition_of=key_partitioner(producer, partitions),
+                                                  present=present))
     pacer = None
     if args.speed or args.rate:
         pacer = replay_schedule.Pacer(args.speed, args.rate, args.fast_until,
@@ -410,18 +503,25 @@ def main():
            "speed": args.speed, "fast_until": args.fast_until, "rate": args.rate, "seed": args.seed,
            "late_fraction": args.late_fraction, "late_minutes": args.late_minutes,
            "duplicate_fraction": args.duplicate_fraction, "marker": not args.no_marker,
-           "offsets_before": end_offsets(consumer, args.topic),
+           "offsets_before": end_offsets(consumer, args.topic), "held_after_last_close": sum(present.values()),
            "started": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
     report = progress_file(args.progress, flights, messages, run) if args.progress else None
     seconds = send(producer, args.topic, records, pacer, report)
-    if not args.no_marker:
+    leftover = sum(present.values())  # held messages of days this run does not send: after --end
+    marked = not args.no_marker and not leftover
+    if marked:
         end_marker = marker(last[0])
         send(producer, args.topic, [(Delivery(last[0], None, MARKER, end_marker), None, None)])
+    if leftover:
+        logger.warning("%d message(s) in the topic match none of this run (days after --end %s): no end marker, "
+                       "run again with a later --end to finish them", leftover, end)
     if report:  # every message is acknowledged here: the topic grew by exactly what was sent
-        report(messages, finished=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-               offsets_after=end_offsets(consumer, args.topic))
+        report(sent[0], finished=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+               offsets_after=end_offsets(consumer, args.topic), skipped_held=messages - sent[0],
+               closes_sent=closes[0], marker_sent=marked)
     consumer.close()
-    logger.info("Sent %d messages in %.1f s (%.0f per second)", messages, seconds, messages / max(seconds, 1e-9))
+    logger.info("Sent %d of %d messages in %.1f s (%.0f per second); %d were in the topic already",
+                sent[0], messages, seconds, sent[0] / max(seconds, 1e-9), messages - sent[0])
 
 
 if __name__ == "__main__":

@@ -45,7 +45,7 @@ flowchart LR
 | Layer | What it does | Code |
 |---|---|---|
 | Batch | Keeps the full history and recomputes the batch views; new months are added monthly | `batch/`, `us_bearu_monthly/`, `flow/` |
-| Speed | Live flights from the API into BigQuery; windowed statistics on the stream | `aviation_stack/`, `streaming/` |
+| Speed | Replayed BTS flights through Kafka into windowed statistics; the API into BigQuery (`spark_consumer.py`) is the cloud variant, never run | `streaming/`, `aviation_stack/` |
 | Serving | Views defined once in SQL, for BigQuery and Spark | `us_bearu_monthly/app/sql/`, `serving/` |
 | Analysis | Charts over the whole history, abnormal cancellation days, arrival delay prediction | `analytics/`, `ml/` |
 | Presentation | Dashboard with the tabs Overview, Live, Stream, History, Abnormal days, Delay prediction | `dashboard/` |
@@ -60,8 +60,8 @@ How the layers fit together, and the rules of the serving layer: [docs/lambda_pi
 |---|---|
 | [BTS On-Time Performance](https://www.transtats.bts.gov/) | One row per scheduled flight: date, airline, flight number, airports, scheduled and actual times, delays, cancellations, causes |
 | [Harvard Dataverse, doi:10.7910/DVN/HG7NV7](https://doi.org/10.7910/DVN/HG7NV7) | The same table for 1990-1999, which BTS no longer serves |
-| [AviationStack](https://aviationstack.com/) | Live flight states as JSON (free plan: 100 requests a month) |
-| [FAA NAS Status](https://nasstatus.faa.gov/) | Ground delay programs, ground stops and closures in force now, as XML (no key) |
+| [AviationStack](https://aviationstack.com/) | Live flight states as JSON (free plan: 100 requests a month). Wired (`aero_api_poll`), not run: the project has no key |
+| [FAA NAS Status](https://nasstatus.faa.gov/) | Ground delay programs, ground stops and closures in force now, as XML (no key). Polled into `aviation.faa`; no job reads it yet |
 
 ## Run on a Kubernetes cluster
 
@@ -88,17 +88,19 @@ flowchart LR
     S -- Parquet --> D
 ```
 
-HDFS and Cassandra do not fit together with Kafka and Spark in 8 GB, so one runs at a time:
-`bash k8s/mode.sh hdfs` or `bash k8s/mode.sh serving`.
+In a Docker VM of 8 GB (the Windows machine of `docs/cluster/`) HDFS and Cassandra did not fit
+together with Kafka and Spark, so one runs at a time: `bash k8s/mode.sh hdfs` or `bash k8s/mode.sh serving`.
 
 ```bash
-# 1. The master dataset (about 8 GB of downloads, 1.7 GB as Parquet)
+# 1. The master dataset up to June 2026 and the held-out months July-September 2026 that the replay
+#    sends (about 8 GB of downloads, 1.69 GiB as Parquet); --end defaults to 2024-12
 uv sync
-uv run python -m batch.ingest_history --output out/history
+uv run python -m batch.ingest_history --output out/history --end 2026-06
+uv run python -m batch.ingest_history --output out/holdout --start 2026-07 --end 2026-09
 
 # 2. A cluster with one control plane and three workers; creates the Kafka topics of k8s/topics.sh
-#    (the brokers create none on their own). A third argument gives the holdout folder to replay.
-bash k8s/cluster.sh up out/history out/cluster
+#    (the brokers create none on their own). The third argument is the holdout folder (/data/holdout).
+bash k8s/cluster.sh up out/history out/cluster out/holdout
 bash k8s/topics.sh describe                              # partitions, replicas, in-sync copies
 bash k8s/cluster.sh doctor     # after a reboot of this machine: inotify limits, crashing system pods
 bash k8s/cluster.sh clock      # doctor says when: the host clock was ahead and went back (TLS "not yet valid")
@@ -112,10 +114,12 @@ uv run python -m benchmarks.report --results out/cluster/bench/results.jsonl --o
 KILL_EXECUTOR=1 bash k8s/stream-demo.sh
 KILL_BROKER=1 KILL_EXECUTOR=1 bash k8s/stream-demo.sh    # also kill a Kafka broker during the replay
 
-# 4b. The speed layer as a long-running app, fed by a paced replay (x1440: one day per minute)
-bash k8s/demo.sh start        # stop: delete it; reset: stop, recreate the topic, delete output and checkpoints, start
-kubectl --context kind-aero -n aero exec deploy/spark-client -- python3 -m streaming.replay --master /data/history \
-    --bootstrap kafka:9092 --start 2024-07-15 --end 2024-07-17 --speed 1440 --progress /shared/stream/replay.json
+# 4b. The speed layer as a long-running app, fed by a paced replay of held-out days (x1440: one day
+#     per minute); the same as the aero_replay DAG. The stream-demo.sh runs above use master days
+#     and are pipeline tests, not speed days
+bash k8s/demo.sh start        # stop: delete it; reset: stop, recreate the topic, clear output, checkpoints and boundary, start
+kubectl --context kind-aero -n aero exec deploy/spark-client -- python3 -m streaming.replay --master /data/holdout \
+    --bootstrap kafka:9092 --start 2026-07-01 --end 2026-07-03 --speed 1440 --progress /shared/stream/replay.json
 kubectl --context kind-aero -n aero exec deploy/spark-client -- python3 -m streaming.lag \
     --checkpoint /shared/stream/checkpoint --bootstrap kafka:9092    # messages not yet read, per partition
 
@@ -131,7 +135,7 @@ bash benchmarks/kafka/rolling_restart.sh          # E10: the brokers restarted o
 #     after switching branch, `bash k8s/cluster.sh image`. UI: http://127.0.0.1:8080, user admin
 bash k8s/airflow.sh up        # password: bash k8s/airflow.sh password; status; down
 kubectl --context kind-aero -n airflow exec statefulset/airflow-scheduler -c scheduler -- airflow dags trigger \
-    aero_replay --conf '{"end": "2026-07-02"}'   # a retry resumes after the last closed day
+    aero_replay --conf '{"end": "2026-07-02"}'   # a retry resumes after the last closed day, skipping what the topic holds
 #     aero_replay sends the holdout (/data/holdout) from 2026-07-01 at x1440 unless the conf says otherwise
 #     aero_api_poll (every 8 h) needs AVIATIONSTACK_API_KEY in aviation_stack/.env before `up`;
 #     aero_batch_cycle (every 30 min) moves the batch/speed boundary, never to a day up to the master's last

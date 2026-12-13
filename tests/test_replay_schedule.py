@@ -167,3 +167,48 @@ def test_resume_after_a_partial_close_skips_what_a_partition_already_closed():
     assert closes == sorted([(D.isoformat(), 1), (D.isoformat(), 2)]
                             + [((D + ONE_DAY).isoformat(), p) for p in (0, 1, 2)])
     assert len(sent) == len(ds) - sum(1 for x in ds if x.day == D and partition_of(x.key) == 0)
+
+
+def with_ids(ds):
+    """The deliveries with an event_id, as the replay's messages have."""
+    return [d._replace(message={"event_id": f"{d.key}|{i}"}) for i, d in enumerate(ds)]
+
+
+def test_resume_skips_what_the_topic_holds_after_its_last_close():
+    # killed mid-day: the first 30 messages are in the topic (after the last close), the day is not closed
+    ds = with_ids(sorted(deliveries_for_two_days(), key=lambda x: x.at))
+    counts = Counter(x.day for x in ds)
+    present = Counter(d.message["event_id"] for d in ds[:30])
+    out = list(replay_schedule.with_closes(ds, counts, partitions=[0, 1], present=present))
+    sent = [d for d, _, _ in out if d]
+    assert sent == ds[30:]
+    # the skipped messages still count: both days close on both partitions
+    assert sorted((m["day"], p) for _, m, p in out if m) == sorted(
+        (day.isoformat(), p) for day in (D, D + ONE_DAY) for p in (0, 1))
+    assert not +present  # every id the topic held was matched
+
+
+def test_resume_sends_the_second_copy_of_a_duplicate_the_topic_holds_once():
+    d = with_ids([Delivery(T0, D, "K1", {})])[0]
+    out = list(replay_schedule.with_closes([d, d], {D: 2}, partitions=[0], present=Counter([d.message["event_id"]])))
+    assert [x for x, _, _ in out if x] == [d]
+
+
+def test_a_message_far_ahead_of_an_open_day_is_an_error():
+    # read_tail looks for the messages of days not closed only CLOSE_LAG_DAYS back
+    early = dt.date(2024, 7, 1)
+    late = early + dt.timedelta(days=replay_schedule.CLOSE_LAG_DAYS)
+    deliveries = [Delivery(dt.datetime(2024, 7, 1, 8), early, "A", {}),
+                  Delivery(dt.datetime(2024, 7, 5, 8), late, "B", {}),
+                  Delivery(dt.datetime(2024, 7, 5, 9), early, "A", {})]
+    with pytest.raises(ValueError, match="before 2024-07-01 is closed"):
+        list(replay_schedule.with_closes(deliveries, {early: 2, late: 1}, [0]))
+
+
+def test_close_lag_check_refuses_a_day_that_ends_too_late():
+    day, horizon = dt.date(2024, 7, 1), dt.timedelta(hours=3)
+    limit = dt.datetime(2024, 7, 4, 21)  # midnight of day + 4, less the horizon
+    replay_schedule.check_close_lag(day, [Delivery(limit - dt.timedelta(seconds=1), day, "A", {})], horizon)
+    replay_schedule.check_close_lag(day, [], horizon)
+    with pytest.raises(ValueError, match="CLOSE_LAG_DAYS"):
+        replay_schedule.check_close_lag(day, [Delivery(limit, day, "A", {})], horizon)
