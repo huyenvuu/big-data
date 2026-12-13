@@ -1,0 +1,52 @@
+# Apache Airflow chart 1.22.0 (Airflow 3.2.2) for the kind cluster; installed by k8s/airflow.sh.
+# LocalExecutor: tasks run as processes of the scheduler pod, and every job is a pod of its own
+# (KubernetesPodOperator) in namespace aero, so Airflow itself stays small (about 0.6 GiB measured,
+# docs/superpowers/trials/2026-12-09-kind-airflow/results.md).
+executor: LocalExecutor
+postgresql: {enabled: false}   # airflow-pg.yaml instead: one plain Deployment with a PVC
+redis: {enabled: false}
+statsd: {enabled: false}
+triggerer: {enabled: false}    # no deferrable operators
+dagProcessor:
+  enabled: true
+  resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 768Mi}}
+
+# Secrets made by airflow.sh, kept across upgrades (the chart would generate new ones)
+data: {metadataSecretName: airflow-metadata}
+fernetKeySecretName: airflow-fernet
+apiSecretKeySecretName: airflow-api
+jwtSecretName: airflow-jwt
+
+nodeSelector: {aero/singletons: "true"}
+
+# DAGs straight from the repository: every kind node mounts it read-only at /aero/repo
+volumes:
+  - {name: aero-dags, hostPath: {path: /aero/repo/airflow/dags, type: Directory}}
+volumeMounts:
+  - {name: aero-dags, mountPath: /opt/airflow/dags, readOnly: true}
+
+config:
+  core: {load_examples: "False", parallelism: 4}
+  dag_processor: {refresh_interval: 30}
+  scheduler: {catchup_by_default: "False"}
+
+apiServer:
+  resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 1Gi}}
+  service:
+    type: NodePort
+    ports: [{name: api-server, port: 8080, nodePort: 30080}]   # kind maps it to 127.0.0.1:8080
+
+# helm --wait deadlocks with the hook jobs (trial finding 3)
+migrateDatabaseJob: {useHelmHooks: false, applyCustomEnv: false}
+# The chart's user job passes the password as `-p <password>` in its pod spec; airflow.sh creates the
+# admin itself, with the password on stdin
+createUserJob: {enabled: false}
+
+scheduler:
+  resources: {requests: {cpu: 250m, memory: 512Mi}, limits: {memory: 1536Mi}}
+
+# With LocalExecutor the scheduler is a StatefulSet whose task-log volume takes its size from the worker
+# settings; the chart's 100Gi would be a folder on the host disk in kind. The log groomer keeps 15 days.
+workers:
+  celery:
+    persistence: {size: 2Gi}

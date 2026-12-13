@@ -3,7 +3,9 @@ kind: Namespace
 metadata:
   name: aero
 ---
-# The Spark driver creates its executor pods with this account
+# The Spark driver creates its executor pods with this account, and spark-submit (cluster mode, run
+# in spark-client) the driver pod, its service and its config map. Only that: no Secrets, no exec,
+# no workloads (ClusterRole edit before 2026-12-13 could read the API key Secret and delete brokers)
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -11,18 +13,40 @@ metadata:
   namespace: aero
 ---
 apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: spark-driver
+  namespace: aero
+rules:
+  - apiGroups: [""]
+    resources: [pods, services, configmaps, persistentvolumeclaims]
+    verbs: [get, list, watch, create, delete, deletecollection, patch, update]
+  - apiGroups: [""]
+    resources: [pods/log]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: spark-edit
+  name: spark-driver
   namespace: aero
 roleRef:
   apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: edit
+  kind: Role
+  name: spark-driver
 subjects:
   - kind: ServiceAccount
     name: spark
     namespace: aero
+---
+# Airflow task pods that do not start Spark (replay, audit, polls, boundary): no role and no token,
+# so a task cannot read the API key Secret or delete the brokers through the Kubernetes API
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aero-task
+  namespace: aero
+automountServiceAccountToken: false
 ---
 # spark-submit and the replay producer run inside this pod
 apiVersion: apps/v1

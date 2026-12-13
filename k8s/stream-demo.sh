@@ -44,6 +44,10 @@ if [ -n "$("${KUBECTL[@]}" get pods -l aero-stream=true -o name 2>/dev/null)" ];
   echo "The long-running demo apps are up and use the same topic and folder: bash k8s/demo.sh stop first" >&2
   exit 1
 fi
+if ! busy="$(bash k8s/demo.sh idle)"; then # an Airflow replay or batch cycle on the topic recreated below
+  echo "Not recreating $TOPIC, $busy: mark the run failed in Airflow (or wait for it) first" >&2
+  exit 1
+fi
 "${KUBECTL[@]}" exec deploy/spark-client -- sh -c 'rm -rf /shared/stream && mkdir -p /shared/stream'
 stage topic
 # shellcheck disable=SC2154 # code is set inside the trap
@@ -57,6 +61,8 @@ if [ -n "${CASSANDRA:-}" ]; then # what an earlier run stored must not pass for 
   done
 fi
 bash k8s/topics.sh recreate "$TOPIC" >/dev/null
+# the published boundary came from the old topic's closes (streaming/boundary.py)
+"${KUBECTL[@]}" exec deploy/spark-client -- python3 -m streaming.boundary reset --published /shared/views/boundary.json >/dev/null
 
 replay() {
   "${KUBECTL[@]}" exec deploy/spark-client -- python3 -m streaming.replay --master "$MASTER" \

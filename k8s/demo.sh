@@ -81,8 +81,10 @@ reset() {
     'pkill -f "[s]treaming.replay"; for _ in $(seq 60); do pgrep -f "[s]treaming.replay" >/dev/null || exit 0; sleep 1; done; exit 1' ||
     { echo "The replay is still running after 60 s" >&2; exit 1; }
   bash k8s/topics.sh recreate "$TOPIC"
-  # the published boundary belongs to the old topic's day_closed markers
-  "${KUBECTL[@]}" exec deploy/spark-client -- rm -rf /shared/stream /shared/views/boundary.json
+  # the published boundary belongs to the old topic's day_closed markers: clear it at a new epoch, so a
+  # batch cycle that computed from the old topic cannot publish over the new one (streaming/boundary.py)
+  "${KUBECTL[@]}" exec deploy/spark-client -- sh -c \
+    'rm -rf /shared/stream && python3 -m streaming.boundary reset --published /shared/views/boundary.json'
   # an HDFS checkpoint left from an HDFS=1 run would bring back its old watermark, whatever HDFS says now
   if "${KUBECTL[@]}" get deployment hdfs-client >/dev/null 2>&1; then
     "${KUBECTL[@]}" exec deploy/hdfs-client -- hdfs dfs -rm -r -f -skipTrash /checkpoints/stream >/dev/null
@@ -94,5 +96,7 @@ case "${1:-}" in
   start) start ;;
   stop) stop ;;
   reset) reset ;;
-  *) echo "usage: $0 start | stop | reset" >&2; exit 2 ;;
+  # for scripts that recreate the topic too (benchmarks/kafka/worker_loss.sh): exit 1 with the reason
+  idle) if busy="$(airflow_busy)"; then echo "$busy"; exit 1; fi ;;
+  *) echo "usage: $0 start | stop | reset | idle" >&2; exit 2 ;;
 esac
