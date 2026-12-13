@@ -896,6 +896,17 @@ def inputs_chart(folder, title):
     )
 
 
+def thresholds():
+    """The probability each model says "late" from, as written when it was trained."""
+    found = {}
+    for name, path in (("Logistic regression", os.path.join(MODEL, "run_info.json")),
+                       ("LightGBM", os.path.join(MODEL, "same_day", "meta.json"))):
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                found[name] = json.load(f)["threshold"]
+    return found
+
+
 def two_models():
     """The models that make predictions, side by side on the same test year."""
     metrics = csv(MODEL, "metrics.csv")
@@ -911,13 +922,16 @@ def two_models():
         return {"model": model, "when": when, "uses": uses, "used_for": used_for, "roc_auc": test["roc_auc"],
                 "top10": 100 * test["top10pct_delay_rate"]}
 
+    limits = thresholds()
     rows = [row(metrics, info["best_model"], info["best_model"], "Any time before", "Schedule and past years",
                 "Trying one flight")]
+    rows[0]["late_from"] = 100 * info["threshold"]
     if same_day is not None:
         with open(os.path.join(folder, "meta.json"), encoding="utf-8") as f:
             meta = json.load(f)
         rows.append(row(same_day, meta["model"], "LightGBM", f"{meta['horizon_minutes'] // 60} hours before departure",
                         "The same, plus today's delays", "Replayed flights"))
+        rows[-1]["late_from"] = 100 * limits["LightGBM"]
     section("Will the flight arrive 15+ minutes late?")
     table_card(
         pd.DataFrame(rows),
@@ -928,17 +942,59 @@ def two_models():
             "when": "Predicts",
             "uses": "Uses",
             "used_for": "Used for",
+            "late_from": st.column_config.NumberColumn('Says "late" from', format="%.0f%%"),
             "roc_auc": st.column_config.NumberColumn("ROC AUC", format="%.3f"),
             "top10": st.column_config.NumberColumn("Late among riskiest 10% (%)", format="%.0f"),
         },
     )
-    st.caption(f"Tested on {info['test_year']}. ROC AUC: 0.5 = guessing, 1 = perfect.")
+    st.caption(f"Tested on {info['test_year']}. ROC AUC: 0.5 = guessing, 1 = perfect. "
+               f"Truly late = arrived 15+ minutes late.")
     if same_day is not None:
         chart_card(inputs_chart(folder, "LightGBM: what matters most"), use_container_width=True)
 
 
+@st.fragment
+def sample_check():
+    """Ten replayed flights drawn at random: what each model said, and what happened."""
+    scored = scored_frame()
+    if scored is None:
+        return
+    known = scored[scored["arrival_delay_minutes"].notna()]
+    if known.empty:
+        return
+    late = known["arrival_delay_minutes"].astype(float) >= 15
+    models = [("Logistic regression", "delay_probability", "predicted_delayed")]
+    if "schedule_probability" in known:
+        models = [("LightGBM", "delay_probability", "predicted_delayed"),
+                  ("Logistic regression", "schedule_probability", "schedule_flagged")]
+    section("10 random replayed flights: prediction vs reality")
+    seed = st.session_state.setdefault("sample_seed", 1)
+    if st.button("Show 10 other flights", key="sample_again"):
+        seed = st.session_state["sample_seed"] = seed + 1
+    pick = known.sample(min(10, len(known)), random_state=seed).sort_values("scheduled_departure")
+    actual = pick["arrival_delay_minutes"].astype(float)
+    table = pd.DataFrame({
+        "departure": pick["scheduled_departure"].dt.strftime("%d %b %H:%M"),
+        "flight": pick["flight"],
+        "route": pick["origin"] + " → " + pick["dest"],
+    })
+    for name, probability, flag in models:
+        table[name] = [f"{'✅' if bool(f) == (a >= 15) else '❌'} {'late' if f else 'on time'} ({100 * p:.0f}%)"
+                       for p, f, a in zip(pick[probability], pick[flag], actual)]
+    table["reality"] = [f"late {a:.0f} min" if a >= 15 else "on time" for a in actual]
+    headers = {"departure": "Scheduled departure", "flight": "Flight", "route": "Route", "reality": "What happened"}
+    headers.update({name: f"{name} (late from {100 * value:.0f}%)" for name, value in thresholds().items() if name in table})
+    table_card(table, hide_index=True, use_container_width=True, column_config=headers)
+    right = ", ".join(f"{name} {100 * ((known[flag] == 1) == late).mean():.0f}%" for name, _, flag in models)
+    st.caption(
+        f"✅ = right, ❌ = wrong. Right on all {len(known):,} flights: {right}. "
+        f"Always saying 'on time' would be right {100 * (~late).mean():.0f}%."
+    )
+
+
 def model_tab():
     two_models()
+    sample_check()
     flight_form()
     scored_flights()
     model_results()

@@ -329,10 +329,30 @@ def test_the_same_day_model_is_listed_next_to_the_schedule_one(folders):
     (model / "same_day" / "feature_importance.csv").write_text(
         "feature,importance\ninbound_dep_delay,1.0\n", encoding="utf-8")
     (model / "same_day" / "meta.json").write_text(json.dumps({
-        "model": "LightGBM with the day so far", "horizon_minutes": 120, "lookback_minutes": 180}), encoding="utf-8")
+        "model": "LightGBM with the day so far", "horizon_minutes": 120, "lookback_minutes": 180,
+        "threshold": 0.27}), encoding="utf-8")
     app = run()
     assert not app.exception
     table = next(d.value for d in app.dataframe if "used_for" in d.value.columns)
     assert list(table["model"]) == ["Logistic regression", "LightGBM"]
     assert list(table["roc_auc"]) == [0.649, 0.789]
     assert "2 hours before departure" in list(table["when"])
+    assert list(table["late_from"]) == [20, 27]
+
+
+def test_ten_random_flights_are_checked_against_what_happened(folders):
+    # Late exactly when the probability is at least 0.45, so some flagged flights (from 0.2) are wrong
+    scored(folders, 100, arrival=lambda i, p: 30 if p >= 0.45 else 0)
+
+    def sample(app):
+        return next(d.value for d in app.dataframe if "reality" in d.value.columns)
+
+    app = run()
+    assert not app.exception
+    first = sample(app)
+    assert len(first) == 10
+    for said, happened in zip(first["Logistic regression"], first["reality"]):
+        assert said.startswith("✅") == (("late (" in said) == happened.startswith("late"))
+    assert "Right on all 100 flights: Logistic regression 80%" in texts(app.caption)
+    app.button(key="sample_again").click().run()
+    assert list(sample(app)["flight"]) != list(first["flight"])
