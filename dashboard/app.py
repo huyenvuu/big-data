@@ -169,7 +169,7 @@ def live_tab():
     st.caption(f"Official data up to **{watermark:%d %b %Y}**. Later days come from the live feed.")
 
     if live is None or live.empty:
-        st.info("No live flights yet. They need an AviationStack key.")
+        st.info("No live flights yet. Run: bash run_local.sh live")
     else:
         live["flight_date"] = pd.to_datetime(live["flight_date"])
         day = st.selectbox("Flight date", sorted(live["flight_date"].dt.date.unique(), reverse=True))

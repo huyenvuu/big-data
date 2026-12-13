@@ -5,6 +5,7 @@
 #   bash run_local.sh infra     start Kafka, Elasticsearch and Kibana
 #   bash run_local.sh batch     batch views, analysis, abnormal days, and the delay models if there are none
 #   bash run_local.sh stream    replay flights into Kafka, compute windows, check them, score delays
+#   bash run_local.sh live      one AviationStack request into the Live flights tab (key in aviation_stack/.env)
 #   bash run_local.sh ui        build and start the dashboard
 #   bash run_local.sh down      stop the containers (out/ and the Elasticsearch data are kept)
 #
@@ -113,6 +114,32 @@ stream() {
     --available-now --max-offsets 5000 --elasticsearch "$ES" "${today[@]}"
 }
 
+live() {
+  if [ ! -d out/serving/batch_route ]; then
+    echo "Run 'bash run_local.sh batch' first: live flights are compared with the batch views" >&2
+    exit 1
+  fi
+  if [ "${FETCH:-1}" = 1 ]; then # FETCH=0 shows what is already in Kafka, without spending a request
+    if [ ! -f aviation_stack/.env ]; then
+      echo "Put AVIATIONSTACK_API_KEY=<your key> in aviation_stack/.env first" >&2
+      exit 1
+    fi
+    step "One AviationStack request"
+    local log
+    log="$(mktemp)"
+    # The producer polls for ever; stopped before its second request. An error message may carry the key
+    AVIATIONSTACK_POLL_SECONDS=3600 PYTHONUNBUFFERED=1 timeout 45 "${PY[@]}" aviation_stack/kafka_producer.py >"$log" 2>&1 || true
+    sed -E 's/access_key=[^& )]+/access_key=<hidden>/g' "$log"
+    grep -q "^Sent" "$log" || { echo "No flights received" >&2; rm -f "$log"; exit 1; }
+    rm -f "$log"
+  fi
+  step "Kafka to out/aviation_flights_us"
+  PYSPARK_SUBMIT_ARGS="--packages $KAFKA_PACKAGE pyspark-shell" "${PY[@]}" aviation_stack/spark_consumer.py \
+    --output out/aviation_flights_us
+  step "Real-time views"
+  spark "" serving.local_serving --speed-only --speed out/aviation_flights_us --output out/serving
+}
+
 ui() {
   step "Dashboard image"
   docker build -q -f dashboard/dockerfile -t aero-dashboard .
@@ -130,6 +157,6 @@ down() {
 }
 
 case "${1:-}" in
-  infra | batch | stream | ui | down) "$1" ;;
-  *) sed -n 2,12p "$0"; exit 1 ;;
+  infra | batch | stream | live | ui | down) "$1" ;;
+  *) sed -n 2,13p "$0"; exit 1 ;;
 esac

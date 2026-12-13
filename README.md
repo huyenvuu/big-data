@@ -157,6 +157,7 @@ uv run python -m batch.ingest_history --output out/history   # the master datase
 bash run_local.sh infra     # Kafka, Elasticsearch, Kibana
 bash run_local.sh batch     # batch views, analysis, abnormal days, delay models (once; SAME_DAY=0 on a small machine)
 bash run_local.sh stream    # replay 19-20 July 2024, windows, check against batch, delay scores
+bash run_local.sh live      # optional: one AviationStack request into the Live flights tab
 bash run_local.sh ui        # dashboard
 bash run_local.sh down      # stop everything; results stay in out/
 ```
@@ -166,6 +167,9 @@ bash run_local.sh down      # stop everything; results stay in out/
 | http://localhost:8501 | Streamlit dashboard |
 | http://localhost:5601/app/dashboards#/view/aero-speed-layer | Kibana dashboard |
 | http://localhost:9000 | Kafdrop: the Kafka topics |
+
+For `live`, put `AVIATIONSTACK_API_KEY=<your key>` in `aviation_stack/.env` (ignored by git). The free plan
+has 100 requests a month; each run uses one. `FETCH=0 bash run_local.sh live` uses what is already in Kafka.
 
 BTS refuses connections from some networks outside the US, VPNs and cloud machines. If the download
 fails, copy `out/history` (`flights/` and `manifest/`, 1.7 GB) from someone who has it.
