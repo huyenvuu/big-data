@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 # A local Kubernetes cluster for the pipeline, made of containers with kind.
 #
-#   bash k8s/cluster.sh up <master dataset folder> <shared folder>
+#   bash k8s/cluster.sh up <master dataset folder> <shared folder> [holdout folder]
 #   bash k8s/cluster.sh image      rebuild the Spark image after a code change
 #   bash k8s/cluster.sh down       delete the cluster (the shared folder is kept)
+#   bash k8s/cluster.sh doctor     after a reboot: host inotify limits, system pods that crash
 #
-# Needs Docker with about 8 GB of memory, kubectl, and kind (on PATH, or set KIND).
+# A web UI port already taken on this machine stops `up`; move it with AERO_PORT_<port>, for
+# example AERO_PORT_9870=9871 when another HDFS already serves 9870.
+#
+# The master dataset, the holdout months and this repository are bind-mounted read-only into
+# every node (/data/history, /data/holdout, /aero/repo); the shared folder read-write (/shared).
+# Without a holdout folder, an empty one is made in the shared folder.
+# Needs Docker with about 12 GB of memory, kubectl, and kind (on PATH, or set KIND).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # Git Bash on Windows: do not rewrite /data and similar into Windows paths
@@ -13,47 +20,133 @@ export MSYS_NO_PATHCONV=1
 
 KIND="${KIND:-kind}"
 KUBECTL=(kubectl --context kind-aero)
+METRICS_SERVER_VERSION=v0.9.1
 
 host_path() { # the form Docker expects, also from Git Bash
   if command -v cygpath >/dev/null; then cygpath -ma "$1"; else realpath "$1"; fi
 }
 
-image() {
+workers() { # the worker nodes, comma-separated
+  "$KIND" get nodes --name aero | grep worker | paste -sd, -
+}
+
+image() { # only the workers run pods, so the control plane does not need a copy
   docker build -f k8s/spark.Dockerfile -t aero-spark:latest .
-  "$KIND" load docker-image aero-spark:latest --name aero
+  "$KIND" load docker-image aero-spark:latest --name aero --nodes "$(workers)"
+}
+
+inotify_check() { # many pods on one kernel run out of inotify instances: pods then crash on start
+  local instances watches
+  instances="$(sysctl -n fs.inotify.max_user_instances 2>/dev/null || echo 512)"
+  watches="$(sysctl -n fs.inotify.max_user_watches 2>/dev/null || echo 524288)"
+  if [ "$instances" -lt 512 ] || [ "$watches" -lt 524288 ]; then
+    echo "Warning: inotify limits are low ($instances instances, $watches watches). Raise them with:" >&2
+    echo "  sudo sysctl fs.inotify.max_user_instances=512 fs.inotify.max_user_watches=524288" >&2
+    echo "and keep them after a reboot (a reboot restores 128 and kube-proxy then crashes with" >&2
+    echo "\"too many open files\"):" >&2
+    echo "  printf 'fs.inotify.max_user_instances=512\nfs.inotify.max_user_watches=524288\n' | sudo tee /etc/sysctl.d/99-kind.conf" >&2
+    return 1
+  fi
+}
+
+# After a reboot Docker starts the nodes again without `up`, so nothing checks the host: this does
+doctor() {
+  local status=0 pods crashing
+  inotify_check || status=1
+  if pods="$("${KUBECTL[@]}" -n kube-system get pods --no-headers 2>/dev/null)"; then
+    crashing="$(awk '$3 != "Running" && $3 != "Completed"' <<<"$pods")"
+    if [ -n "$crashing" ]; then
+      printf 'System pods not running:\n%s\n' "$crashing" >&2
+      echo "Once the cause is fixed: kubectl --context kind-aero -n kube-system delete pod -l k8s-app=kube-proxy" >&2
+      status=1
+    fi
+  else
+    echo "No cluster answers (kind-aero): bash k8s/cluster.sh up ..." >&2
+    status=1
+  fi
+  [ "$status" = 0 ] && echo "Host limits and system pods look fine"
+  return "$status"
+}
+
+host_ports() { # rewrite the hostPort of each UI from AERO_PORT_<port>; fail on a taken port
+  local port wanted moved=() taken=()
+  for port in $(sed -n 's/.*hostPort: \([0-9]*\).*/\1/p' k8s/kind-cluster.yaml); do
+    wanted="AERO_PORT_$port"
+    wanted="${!wanted:-$port}"
+    if ss -ltnH "sport = :$wanted" 2>/dev/null | grep -q .; then
+      taken+=("$wanted")
+    fi
+    moved+=(-e "s|hostPort: $port,|hostPort: $wanted,|")
+  done
+  if [ "${#taken[@]}" -gt 0 ]; then
+    echo "Ports already in use on this machine: ${taken[*]}. Set AERO_PORT_<port> to another port." >&2
+    exit 1
+  fi
+  sed "${moved[@]}"
+}
+
+metrics_server() { # kubectl top; kind's kubelets have self-signed certificates
+  # once per cluster: a rerun works offline and does not add the flag a second time
+  "${KUBECTL[@]}" -n kube-system get deployment metrics-server >/dev/null 2>&1 && return
+  "${KUBECTL[@]}" apply -f "https://github.com/kubernetes-sigs/metrics-server/releases/download/$METRICS_SERVER_VERSION/components.yaml"
+  "${KUBECTL[@]}" -n kube-system patch deployment metrics-server --type=json \
+    -p '[{"op": "add", "path": "/spec/template/spec/containers/0/args/-", "value": "--kubelet-insecure-tls"}]'
+}
+
+shared_check() { # the shared folder is opened to every pod: only one made for the cluster
+  local real
+  real="$(realpath -m "$1")"
+  case "$real" in
+    / | "$HOME" | /home | /tmp | /root | /etc | /var | /usr | /opt | /srv | /mnt | /media)
+      echo "Refusing to open $1 to the pods: give a folder of its own" >&2
+      exit 1
+      ;;
+  esac
+  # A folder passed by mistake (the repository, a home subfolder, "..") already has files: accept
+  # only an empty folder or one an earlier `up` made (marker or spark-events/ of older versions)
+  if [ -d "$real" ] && [ -n "$(ls -A "$real")" ] && [ ! -e "$real/.aero-shared" ] && [ ! -d "$real/spark-events" ]; then
+    echo "Refusing to open $1 to the pods: it is not empty and was not made by this script" >&2
+    exit 1
+  fi
 }
 
 up() {
-  local master="${1:?master dataset folder}" shared="${2:?shared folder}"
+  local master="${1:?master dataset folder}" shared="${2:?shared folder}" holdout="${3:-}"
   [ -d "$master/flights" ] || { echo "$master has no flights/ folder (run batch.ingest_history first)" >&2; exit 1; }
+  if [ -n "$holdout" ] && [ ! -d "$holdout/flights" ]; then
+    echo "$holdout has no flights/ folder: the replay reads <holdout>/flights/YYYY_MM.parquet" >&2
+    exit 1
+  fi
+  shared_check "$shared"
+  # pods run as other users than this one: on Linux they could not write to a 755 folder. Sticky,
+  # so no user deletes another's files.
   mkdir -p "$shared/spark-events"
+  touch "$shared/.aero-shared"
+  chmod 1777 "$shared" "$shared/spark-events"
+  if [ -z "$holdout" ]; then
+    holdout="$shared/empty-holdout"
+    mkdir -p "$holdout"
+  fi
+  inotify_check || true
 
   clusters="$("$KIND" get clusters 2>/dev/null || true)"
   if ! grep -qx aero <<<"$clusters"; then
     local config
     config="$(mktemp)"
-    sed "s|SHARED_DIR|$(host_path "$shared")|" k8s/kind-cluster.yaml >"$config"
+    sed -e "s|SHARED_DIR|$(host_path "$shared")|" -e "s|MASTER_DIR|$(host_path "$master")|" \
+      -e "s|HOLDOUT_DIR|$(host_path "$holdout")|" -e "s|REPO_DIR|$(host_path .)|" k8s/kind-cluster.yaml | host_ports >"$config"
     "$KIND" create cluster --config "$(host_path "$config")"
     rm -f "$config"
   fi
   image
-
-  # The dataset is copied to each worker's own disk, as a distributed file system would keep a local replica
-  for node in $("$KIND" get nodes --name aero | grep worker); do
-    if ! docker exec "$node" test -d /data/history/flights; then
-      echo "Copying the dataset to $node"
-      docker exec "$node" mkdir -p /data/history
-      docker cp "$(host_path "$master")/flights" "$node:/data/history/flights"
-      docker cp "$(host_path "$master")/manifest" "$node:/data/history/manifest"
-      docker exec "$node" chmod -R a+rX /data
-    fi
-  done
+  metrics_server
 
   "${KUBECTL[@]}" apply -f k8s/base.yaml -f k8s/kafka.yaml
   "${KUBECTL[@]}" -n aero rollout restart deployment spark-client history-server
   "${KUBECTL[@]}" -n aero rollout status deployment spark-client --timeout=180s
   "${KUBECTL[@]}" -n aero rollout status deployment history-server --timeout=180s
   "${KUBECTL[@]}" -n aero rollout status statefulset kafka --timeout=300s
+  bash k8s/topics.sh create
   "${KUBECTL[@]}" get nodes -o wide
   "${KUBECTL[@]}" -n aero get pods -o wide
 }
@@ -61,6 +154,7 @@ up() {
 case "${1:-}" in
   up) shift; up "$@" ;;
   image) image; "${KUBECTL[@]}" -n aero rollout restart deployment spark-client history-server ;;
+  doctor) doctor ;;
   down) "$KIND" delete cluster --name aero ;;
-  *) sed -n 2,9p "$0"; exit 1 ;;
+  *) sed -n 2,10p "$0"; exit 1 ;;
 esac

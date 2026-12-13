@@ -5,7 +5,7 @@
 #   bash k8s/hdfs.sh status   DataNodes, and the health of the dataset's blocks
 #   bash k8s/hdfs.sh down     remove HDFS (the blocks stay on the nodes until the cluster is deleted)
 #
-# Web UI of the NameNode: kubectl --context kind-aero -n aero port-forward namenode-0 9870:9870
+# Web UI of the NameNode: http://localhost:9870 (AERO_PORT_9870 if cluster.sh up moved it)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export MSYS_NO_PATHCONV=1
@@ -22,7 +22,8 @@ status() {
 
 up() {
   docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE"
-  "$KIND" load docker-image "$IMAGE" --name aero
+  # only the workers run pods
+  "$KIND" load docker-image "$IMAGE" --name aero --nodes "$("$KIND" get nodes --name aero | grep worker | paste -sd, -)"
   "${KUBECTL[@]}" apply -f k8s/hdfs.yaml
   "${KUBECTL[@]}" rollout status statefulset namenode --timeout=300s
   "${KUBECTL[@]}" rollout status statefulset datanode --timeout=300s

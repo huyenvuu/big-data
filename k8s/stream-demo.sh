@@ -31,7 +31,8 @@ if [ -n "${CASSANDRA:-}" ]; then
 fi
 # Small executors leave room for Kafka, HDFS and Cassandra on one machine
 MEMORY="--conf spark.executor.memory=${EXECUTOR_MEMORY:-768m}"
-topics() { "${KUBECTL[@]}" exec kafka-0 -- /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 "$@"; }
+# Through a broker that is up: the one this script kills, or one on a stopped machine, may be kafka-0
+topics() { "${KUBECTL[@]}" exec "$(bash k8s/topics.sh broker)" -- /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 "$@"; }
 
 stage() { # where the run stands, shown by the dashboard
   "${KUBECTL[@]}" exec deploy/spark-client -- \
@@ -39,6 +40,10 @@ stage() { # where the run stands, shown by the dashboard
 }
 
 "${KUBECTL[@]}" rollout status statefulset kafka --timeout=180s >/dev/null
+if [ -n "$("${KUBECTL[@]}" get pods -l aero-stream=true -o name 2>/dev/null)" ]; then
+  echo "The long-running demo apps are up and use the same topic and folder: bash k8s/demo.sh stop first" >&2
+  exit 1
+fi
 "${KUBECTL[@]}" exec deploy/spark-client -- sh -c 'rm -rf /shared/stream && mkdir -p /shared/stream'
 stage topic
 # shellcheck disable=SC2154 # code is set inside the trap
@@ -51,9 +56,7 @@ if [ -n "${CASSANDRA:-}" ]; then # what an earlier run stored must not pass for 
     "${KUBECTL[@]}" exec cassandra-0 -- cqlsh --request-timeout=60 -e "TRUNCATE aero.$table"
   done
 fi
-topics --delete --if-exists --topic "$TOPIC" >/dev/null
-sleep 5
-topics --create --topic "$TOPIC" --partitions 3 --replication-factor 3 --config min.insync.replicas=2 >/dev/null
+bash k8s/topics.sh recreate "$TOPIC" >/dev/null
 
 replay() {
   "${KUBECTL[@]}" exec deploy/spark-client -- python3 -m streaming.replay --master "$MASTER" \
@@ -92,11 +95,13 @@ if [ -n "${KILL_BROKER:-}" ]; then
     sleep 2
   done
   recovered="$(topics --describe --topic "$TOPIC")"
-  held="$("${KUBECTL[@]}" exec kafka-0 -- /opt/kafka/bin/kafka-get-offsets.sh \
+  held="$("${KUBECTL[@]}" exec "$(bash k8s/topics.sh broker)" -- /opt/kafka/bin/kafka-get-offsets.sh \
     --bootstrap-server localhost:9092 --topic "$TOPIC" | awk -F: '{n += $3} END {print n}')"
   sent="$(messages_sent)"
-  printf 'Before:\n%s\n\nBroker kafka-2 killed:\n%s\n\nAfter it came back:\n%s\n\nSent: %s messages and 1 end marker. In the topic: %s\n' \
-    "$healthy" "${degraded:-(the replicas never dropped out)}" "$recovered" "$sent" "$held" |
+  days=$((($(date -ud "$END" +%s) - $(date -ud "$START" +%s)) / 86400 + 1))
+  closes=$((days * $(grep -c 'Partition: ' <<<"$recovered")))
+  printf 'Before:\n%s\n\nBroker kafka-2 killed:\n%s\n\nAfter it came back:\n%s\n\nSent: %s flight messages, %s day_closed markers (one per day and partition) and 1 end marker = %s. In the topic: %s\n' \
+    "$healthy" "${degraded:-(the replicas never dropped out)}" "$recovered" "$sent" "$closes" "$((sent + closes + 1))" "$held" |
     "${KUBECTL[@]}" exec -i deploy/spark-client -- tee /shared/stream/broker_failure.txt
 else
   replay

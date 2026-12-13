@@ -1,13 +1,32 @@
-# One control plane and two workers, each a container. cluster.sh fills in SHARED_DIR.
+# One control plane and three workers, each a container; each worker is its own zone, so the
+# three Kafka brokers land on three "machines". cluster.sh fills in SHARED_DIR, MASTER_DIR,
+# HOLDOUT_DIR and REPO_DIR: the data is bind-mounted read-only, not copied into the nodes.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 name: aero
 nodes:
   - role: control-plane
-    extraMounts: &shared
-      - hostPath: "SHARED_DIR"
-        containerPath: /shared
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    extraMounts: &mounts
+      - {hostPath: "SHARED_DIR", containerPath: /shared}
+      - {hostPath: "MASTER_DIR", containerPath: /data/history, readOnly: true}
+      - {hostPath: "HOLDOUT_DIR", containerPath: /data/holdout, readOnly: true}
+      - {hostPath: "REPO_DIR", containerPath: /aero/repo, readOnly: true}
+    extraPortMappings: # web UIs, reachable from this machine only
+      - {containerPort: 30080, hostPort: 8080, listenAddress: 127.0.0.1}   # Airflow
+      - {containerPort: 30601, hostPort: 5601, listenAddress: 127.0.0.1}   # Kibana
+      - {containerPort: 31808, hostPort: 18080, listenAddress: 127.0.0.1}  # Spark history
+      - {containerPort: 30870, hostPort: 9870, listenAddress: 127.0.0.1}   # HDFS NameNode
+      - {containerPort: 30081, hostPort: 8081, listenAddress: 127.0.0.1}   # Kafka UI
   - role: worker
-    extraMounts: *shared
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    labels: {topology.kubernetes.io/zone: zone-a, aero/singletons: "true"}
+    extraMounts: *mounts
   - role: worker
-    extraMounts: *shared
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    labels: {topology.kubernetes.io/zone: zone-b}
+    extraMounts: *mounts
+  - role: worker
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    labels: {topology.kubernetes.io/zone: zone-c}
+    extraMounts: *mounts

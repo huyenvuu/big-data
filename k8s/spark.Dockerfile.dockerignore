@@ -4,6 +4,7 @@
 !aviation_stack/us_airports.csv
 !batch/*.py
 !benchmarks/*.py
+!benchmarks/kafka/*.py
 !serving/*.py
 !streaming/*.py
 !us_bearu_monthly/app/**

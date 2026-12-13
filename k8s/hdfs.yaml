@@ -52,6 +52,18 @@ spec:
     - {name: rpc, port: 8020}
     - {name: web, port: 9870}
 ---
+# The NameNode web UI for the host: kind maps 127.0.0.1:9870 (or AERO_PORT_9870) to this node port
+apiVersion: v1
+kind: Service
+metadata:
+  name: namenode-web
+  namespace: aero
+spec:
+  type: NodePort
+  selector: {app: namenode}
+  ports:
+    - {port: 9870, nodePort: 30870}
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -67,10 +79,8 @@ spec:
       labels: {app: namenode}
     spec:
       enableServiceLinks: false
-      # The metadata lives on this node's disk, so the NameNode stays here
-      nodeSelector: {kubernetes.io/hostname: aero-control-plane}
-      tolerations:
-        - {key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule}
+      # The metadata lives on this node's disk, so the NameNode stays on the singletons worker
+      nodeSelector: {aero/singletons: "true"}
       initContainers:
         - name: own-directory
           image: apache/hadoop:3.3.6
@@ -137,8 +147,6 @@ spec:
       labels: {app: datanode}
     spec:
       enableServiceLinks: false
-      tolerations:
-        - {key: node-role.kubernetes.io/control-plane, operator: Exists, effect: NoSchedule}
       affinity:
         podAntiAffinity: # two DataNodes on one node would put both copies of a block there
           requiredDuringSchedulingIgnoredDuringExecution:

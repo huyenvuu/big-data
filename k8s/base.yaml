@@ -39,11 +39,14 @@ spec:
       labels: {app: spark-client}
     spec:
       serviceAccountName: spark
+      terminationGracePeriodSeconds: 1   # sleep as PID 1 ignores SIGTERM
       containers:
         - name: client
           image: aero-spark:latest
           imagePullPolicy: Never
           command: ["sleep", "infinity"]
+          # the replay producer runs here (peak 500 MiB measured in E9)
+          resources: {requests: {cpu: 100m, memory: 384Mi}, limits: {memory: 1536Mi}}
           volumeMounts:
             - {name: data, mountPath: /data, readOnly: true}
             - {name: shared, mountPath: /shared}
@@ -75,6 +78,8 @@ spec:
           env:
             - name: SPARK_HISTORY_OPTS
               value: "-Dspark.history.fs.logDirectory=file:///shared/spark-events -Dspark.history.fs.update.interval=5s"
+            - {name: SPARK_DAEMON_MEMORY, value: 512m}   # the JVM would size its heap from the host
+          resources: {requests: {cpu: 50m, memory: 384Mi}, limits: {memory: 1Gi}}
           ports:
             - containerPort: 18080
           volumeMounts:
@@ -89,6 +94,8 @@ metadata:
   name: history-server
   namespace: aero
 spec:
+  # kind maps 127.0.0.1:18080 on the host to this node port (k8s/kind-cluster.yaml)
+  type: NodePort
   selector: {app: history-server}
   ports:
-    - port: 18080
+    - {port: 18080, nodePort: 31808}

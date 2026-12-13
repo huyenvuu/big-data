@@ -5,7 +5,7 @@ USER root
 
 RUN pip3 install --no-cache-dir \
     "numpy<2.0" pandas==2.2.3 pyarrow==14.0.1 kafka-python==2.2.15 python-dotenv==1.1.1 \
-    requests==2.32.5 google-cloud-bigquery==3.40.0
+    requests==2.32.5 google-cloud-bigquery==3.40.0 defusedxml==0.7.1
 
 # Spark's Kafka source and what it needs
 ENV MAVEN=https://repo1.maven.org/maven2
