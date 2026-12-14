@@ -730,6 +730,9 @@ def flight_form():
     )
 
 
+FLIGHT_KEY = ["flight_date", "flight", "origin"]
+
+
 def scored_frame():
     """Flights scored by ml.score_stream, the latest score of each."""
     scored = stream_frame("predictions")
@@ -738,7 +741,21 @@ def scored_frame():
     scored = scored[scored["origin"] != "ZZZ"].copy()
     scored["scheduled_departure"] = pd.to_datetime(scored["scheduled_departure"], utc=True).dt.tz_localize(None)
     # A flight sent twice may be scored in two micro-batches; keep its latest score
-    return scored.sort_values("scored_at").drop_duplicates(["flight_date", "flight", "origin"], keep="last")
+    scored = scored.sort_values("scored_at").drop_duplicates(FLIGHT_KEY, keep="last")
+    return with_outcomes(scored, stream_frame("outcomes"))
+
+
+def with_outcomes(scored, outcomes):
+    """Fill in the arrival delays that ml.score_stream learned after scoring (the `landed` messages)."""
+    if outcomes is None or outcomes.empty:
+        return scored
+    arrived = outcomes[FLIGHT_KEY + ["arrival_delay_minutes"]].dropna(subset=["arrival_delay_minutes"])
+    arrived = arrived.drop_duplicates(FLIGHT_KEY, keep="last").rename(columns={"arrival_delay_minutes": "arrived"})
+    for key in FLIGHT_KEY:
+        arrived[key] = arrived[key].astype(scored[key].dtype)
+    merged = scored.merge(arrived, on=FLIGHT_KEY, how="left")
+    merged["arrival_delay_minutes"] = merged["arrival_delay_minutes"].fillna(merged["arrived"])
+    return merged.drop(columns="arrived")
 
 
 def outcome_check(scored):

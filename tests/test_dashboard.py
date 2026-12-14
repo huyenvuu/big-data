@@ -79,6 +79,18 @@ def scored(folder, flights, arrival=None):
     frame.to_parquet(batch / "part-0.parquet", index=False)
 
 
+def arrived(folder, flights, arrival):
+    """ml.score_stream output: the arrival delays it learned after scoring, from the landed messages."""
+    batch = folder / "stream" / "outcomes" / "batch_id=00000001"
+    batch.mkdir(parents=True)
+    frame = pd.DataFrame([{
+        "flight_date": dt.date(2024, 7, 19), "flight": f"DL{i}", "origin": "ATL" if i % 2 else "JFK",
+        "arrival_delay_minutes": arrival(i, (i % 10) / 10 + 0.05),
+    } for i in range(flights)])
+    frame["arrival_delay_minutes"] = frame["arrival_delay_minutes"].astype("int32")
+    frame.to_parquet(batch / "part-0.parquet", index=False)
+
+
 def live_flights(folder, flights):
     """The serving views the Live tab reads: batch_daily and serving_live_flights."""
     serving = folder / "serving"
@@ -243,6 +255,18 @@ def test_a_flight_scored_twice_counts_once(folders):
 def test_known_arrivals_are_compared_with_the_predictions(folders):
     # Probabilities are 0.05, 0.15, ..., 0.95; flagged from 0.2 (8 groups), late from 0.35 (7 of them)
     scored(folders, 100, arrival=lambda i, p: 30 if p >= 0.3 else 0)
+    app = run()
+    assert not app.exception
+    late = next(m for m in app.metric if m.label == "Predicted late that were late")
+    caught = next(m for m in app.metric if m.label == "Late flights caught")
+    assert late.value == "87.5%"
+    assert caught.value == "100.0%"
+
+
+def test_arrivals_learned_after_scoring_are_compared_too(folders):
+    # Scored at departure, with no arrival delay; the landed messages bring it later
+    scored(folders, 100)
+    arrived(folders, 100, lambda i, p: 30 if p >= 0.3 else 0)
     app = run()
     assert not app.exception
     late = next(m for m in app.metric if m.label == "Predicted late that were late")

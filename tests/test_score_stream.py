@@ -13,7 +13,7 @@ from test_portable import lookups, training_rows
 
 from aviation_stack.flight_schema import parse_events
 from ml import delay_prediction, portable, same_day, score_stream
-from streaming import es_sink, replay
+from streaming import es_sink, replay, replay_events
 
 AIRPORTS = ["ATL", "JFK", "BOS"]
 COLUMNS = {
@@ -29,6 +29,17 @@ def message(number, hhmm, day=dt.date(2025, 7, 19), dest="JFK", delay=0.0, arriv
         "Origin": "ATL", "Dest": dest, "CRSDepTime": hhmm, "DepDelay": delay, "CRSArrTime": 1105,
         "ArrDelay": arrival_delay, "Cancelled": 0.0, "Diverted": 0.0,
     })[1]
+
+
+def lifecycle(number, hhmm, arrival_delay=12.0):
+    """The departed and landed messages that streaming.replay_events sends for one flight."""
+    (departed, landed), _ = replay_events.lifecycle({
+        "FlightDate": dt.date(2025, 7, 19), "Reporting_Airline": "DL", "Tail_Number": "N123DL",
+        "Flight_Number_Reporting_Airline": str(number), "Origin": "ATL", "Dest": "JFK", "CRSDepTime": hhmm,
+        "DepDelay": 20.0, "CRSArrTime": 1015, "CRSElapsedTime": 135.0, "ArrDelay": arrival_delay,
+        "Cancelled": 0.0, "Diverted": 0.0,
+    })
+    return departed.message, landed.message
 
 
 @pytest.fixture(scope="module")
@@ -100,7 +111,7 @@ def test_codeshares_and_foreign_flights_are_not_scored(spark, model_folder):
     assert [r["flight"] for r in score_stream.score(rows, tables, model, about).collect()] == ["DL1"]
 
 
-def run_stream(spark, folder, model_folder, batches, elasticsearch=None):
+def run_stream(spark, folder, model_folder, batches, elasticsearch=None, outcomes=False):
     source = folder / "source"
     source.mkdir()
     for i, batch in enumerate(batches):
@@ -111,14 +122,18 @@ def run_stream(spark, folder, model_folder, batches, elasticsearch=None):
         spark.readStream.format("text").option("maxFilesPerTrigger", 1).load(str(source))
         .withColumn("timestamp", F.current_timestamp())
     )
-    scheduled = score_stream.window_stats.deduplicated(score_stream.flights(events, AIRPORTS), "30 minutes")
+    rows = score_stream.flights(events, AIRPORTS)
+    scheduled = score_stream.window_stats.deduplicated(rows, "30 minutes")
     model, tables, about = score_stream.load_model(str(model_folder))
     output = str(folder / "out")
     os.makedirs(output)
-    query = score_stream.start_query(scheduled, output, str(folder / "checkpoint"), model, tables, about,
-                                     {"availableNow": True}, elasticsearch)
+    checkpoint, trigger = str(folder / "checkpoint"), {"availableNow": True}
+    queries = [score_stream.start_query(scheduled, output, checkpoint, model, tables, about, trigger, elasticsearch)]
+    if outcomes:
+        queries.append(score_stream.start_outcome_query(
+            score_stream.arrivals(rows, "30 minutes"), output, checkpoint, trigger, elasticsearch))
     log = os.path.join(output, "score_progress.jsonl")
-    score_stream.window_stats.follow([query], log, duration=120)
+    score_stream.window_stats.follow(queries, log, duration=120)
     with open(log, encoding="utf-8") as f:
         progress = [json.loads(line) for line in f]
     return output, progress
@@ -149,6 +164,31 @@ def test_without_the_option_nothing_goes_to_elasticsearch(spark, tmp_path, model
     output, _ = run_stream(spark, tmp_path, model_folder, [[message(1, 800)]])
     assert sent == []
     assert spark.read.parquet(os.path.join(output, "predictions")).count() == 1
+
+
+def test_the_arrival_delay_of_the_landed_message_is_kept_for_the_prediction(spark, tmp_path, model_folder, sent):
+    departed1, landed1 = lifecycle(1, 800)
+    departed2, landed2 = lifecycle(2, 815, arrival_delay=-4.0)
+    # The landed message of DL1 is sent twice, as when a replay starts again
+    batches = [[departed1, departed2], [landed1], [landed1, landed2]]
+    output, progress = run_stream(spark, tmp_path, model_folder, batches, "localhost:9200", outcomes=True)
+
+    # Scored once, at departure, when the arrival is not known yet
+    predictions = spark.read.parquet(os.path.join(output, "predictions")).collect()
+    assert sorted(r["flight"] for r in predictions) == ["DL1", "DL2"]
+    assert all(r["arrival_delay_minutes"] is None for r in predictions)
+
+    found = spark.read.parquet(os.path.join(output, "outcomes"))
+    assert {f.name: f.dataType.simpleString() for f in found.schema.fields if f.name != "batch_id"} == {
+        "flight_date": "date", "flight": "string", "origin": "string", "arrival_delay_minutes": "int"}
+    day = dt.date(2025, 7, 19)
+    assert sorted(tuple(r) for r in found.select("flight_date", "flight", "origin", "arrival_delay_minutes").collect()) == [
+        (day, "DL1", "ATL", 12), (day, "DL2", "ATL", -4)]
+    assert sum(p["dropped_duplicates"] for p in progress if p["query"] == "flight_outcomes") == 1
+
+    # Both go to the same documents: two predictions, then their arrival delays one by one
+    assert [index for index, _ in sent] == ["aero-delay-predictions"] * 3
+    assert sorted(count for _, count in sent) == [1, 1, 2]
 
 
 @pytest.fixture(scope="module")

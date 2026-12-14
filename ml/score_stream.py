@@ -18,6 +18,13 @@ Each micro-batch writes <output>/predictions/batch_id=NNNNNNNN, overwritten if S
 batch. With --elasticsearch the rows also go to the index aero-delay-predictions, where scoring a
 flight again replaces its document.
 
+What happened to a flight often comes later than the message it is scored on: the replay sends a
+`departed` message, then a `landed` one with the arrival delay. A second query keeps, once per flight,
+every message that carries an arrival delay and writes <output>/outcomes/batch_id=NNNNNNNN (flight_date,
+flight, origin, arrival_delay_minutes), which the dashboard joins to the predictions. With
+--elasticsearch the arrival delay is added to the flight's prediction document, as an upsert by the
+same key, so it does not matter which of the two arrives first.
+
 Usage:
   python -m ml.score_stream --topic aviation.replay --model /out/delay_model --output /out/stream
 Needs the package org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.4, and for --elasticsearch
@@ -288,6 +295,48 @@ def start_query(flights_df, output, checkpoint, model, lookups, about, trigger=N
     return writer.start()
 
 
+def arrivals(flights_df: DataFrame, watermark=window_stats.WATERMARK) -> DataFrame:
+    """The messages of flights() that carry an arrival delay, once per flight (key as window_stats)."""
+    return window_stats.deduplicated(flights_df.filter(F.col("arrival_delay").isNotNull()), watermark)
+
+
+def outcomes(rows: DataFrame) -> DataFrame:
+    """What happened to each flight: its key in the predictions, and how late it arrived."""
+    return rows.select(
+        F.to_date("flight_date").alias("flight_date"),
+        "flight",
+        "origin",
+        F.col("arrival_delay").cast("int").alias("arrival_delay_minutes"),
+    )
+
+
+def outcome_writer(output, elasticsearch=None):
+    """foreachBatch sink of the arrivals: one folder per micro-batch, overwritten if the batch is repeated."""
+
+    def write(rows, batch_id):
+        found = outcomes(rows).persist()
+        if not found.isEmpty():
+            found.coalesce(1).write.mode("overwrite").parquet(
+                os.path.join(output, "outcomes", f"batch_id={batch_id:08d}"))
+            if elasticsearch:
+                # Same id as the prediction: the arrival delay is added to its document
+                es_sink.to_elasticsearch(found, INDEX, elasticsearch)
+        found.unpersist()
+
+    return write
+
+
+def start_outcome_query(arrived_df, output, checkpoint, trigger=None, elasticsearch=None):
+    writer = (
+        arrived_df.writeStream.queryName("flight_outcomes").outputMode("append")
+        .foreachBatch(outcome_writer(output, elasticsearch))
+        .option("checkpointLocation", os.path.join(checkpoint, "flight_outcomes"))
+    )
+    if trigger:
+        writer = writer.trigger(**trigger)
+    return writer.start()
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("py4j").setLevel(logging.WARNING)
@@ -331,12 +380,17 @@ def main():
     if args.max_offsets:
         reader = reader.option("maxOffsetsPerTrigger", args.max_offsets)
 
-    scheduled = window_stats.deduplicated(flights(parse_events(reader.load()), load_us_airports()), args.watermark)
+    messages = flights(parse_events(reader.load()), load_us_airports())
+    scheduled = window_stats.deduplicated(messages, args.watermark)
     trigger = {"availableNow": True} if args.available_now else {"processingTime": args.trigger}
-    query = start_query(scheduled, args.output, args.checkpoint or os.path.join(args.output, "checkpoint"),
-                        model, lookups, about, trigger, args.elasticsearch, today)
-    window_stats.follow([query], os.path.join(args.output, "score_progress.jsonl"), args.duration)
-    query.stop()
+    checkpoint = args.checkpoint or os.path.join(args.output, "checkpoint")
+    queries = [
+        start_query(scheduled, args.output, checkpoint, model, lookups, about, trigger, args.elasticsearch, today),
+        start_outcome_query(arrivals(messages, args.watermark), args.output, checkpoint, trigger, args.elasticsearch),
+    ]
+    window_stats.follow(queries, os.path.join(args.output, "score_progress.jsonl"), args.duration)
+    for query in queries:
+        query.stop()
     spark.stop()
 
 
