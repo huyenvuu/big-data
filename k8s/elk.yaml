@@ -36,14 +36,16 @@ spec:
             - {name: xpack.security.enabled, value: "false"}
             # The nodes keep vm.max_map_count low; reading files without mmap needs no change to it
             - {name: node.store.allow_mmap, value: "false"}
-            - {name: ES_JAVA_OPTS, value: "-Xms1g -Xmx1g"}
+            - {name: ES_JAVA_OPTS, value: "-Xms512m -Xmx512m"}
+            # The nodes share the host's disk; do not turn the indices read-only when it fills up
+            - {name: cluster.routing.allocation.disk.threshold_enabled, value: "false"}
           ports:
             - containerPort: 9200
           readinessProbe:
             httpGet: {path: "/_cluster/health?local=true", port: 9200}
             periodSeconds: 5
           resources:
-            limits: {memory: 2Gi}
+            limits: {memory: 1280Mi}
           volumeMounts:
             - {name: data, mountPath: /usr/share/elasticsearch/data}
   volumeClaimTemplates:
@@ -55,7 +57,7 @@ spec:
           requests: {storage: 2Gi}
 ---
 # Kibana. From the host: kubectl --context kind-aero -n aero port-forward svc/kibana 5601,
-# from a container on the kind network: aero-control-plane:30561
+# from a container on the kind network: aero-control-plane:30601 (kind maps 127.0.0.1:5601 to it)
 apiVersion: v1
 kind: Service
 metadata:
@@ -66,7 +68,7 @@ spec:
   selector: {app: kibana}
   ports:
     - port: 5601
-      nodePort: 30561
+      nodePort: 30601
 ---
 apiVersion: apps/v1
 kind: Deployment

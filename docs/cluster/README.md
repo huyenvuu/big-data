@@ -397,7 +397,7 @@ airport's local clock, as in the rest of the speed layer (`setup.sh` sets Kibana
 they are labelled).
 
 Not yet run: `bash k8s/mode.sh elk` and `ELASTIC=1 bash k8s/stream-demo.sh` on the kind cluster
-(`k8s/elk.yaml`, Kibana on port-forward `svc/kibana 5601` or `aero-control-plane:30561` from the kind network),
+(`k8s/elk.yaml`, Kibana on http://localhost:5601 through kind's port mapping, or `aero-control-plane:30601` from the kind network),
 and `streaming/verify.py --elasticsearch` inside the cluster. Elasticsearch has one node and no replica:
 like Cassandra here, it shows the data model and idempotent writes, not replication.
 

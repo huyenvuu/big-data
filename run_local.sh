@@ -127,10 +127,10 @@ live() {
     step "One AviationStack request"
     local log
     log="$(mktemp)"
-    # The producer polls for ever; stopped before its second request. An error message may carry the key
-    AVIATIONSTACK_POLL_SECONDS=3600 PYTHONUNBUFFERED=1 timeout 45 "${PY[@]}" aviation_stack/kafka_producer.py >"$log" 2>&1 || true
+    # One request; the topic spark_consumer.py reads, over http as the free plan has always been used
+    "${PY[@]}" aviation_stack/kafka_producer.py --once --topic aviation.flights --scheme http >"$log" 2>&1 || true
     sed -E 's/access_key=[^& )]+/access_key=<hidden>/g' "$log"
-    grep -q "^Sent" "$log" || { echo "No flights received" >&2; rm -f "$log"; exit 1; }
+    grep -q " Sent [0-9]* flights" "$log" || { echo "No flights received" >&2; rm -f "$log"; exit 1; }
     rm -f "$log"
   fi
   step "Kafka to out/aviation_flights_us"

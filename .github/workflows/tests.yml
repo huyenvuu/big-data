@@ -42,11 +42,11 @@ jobs:
         run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
 
       # Kubernetes manifests against the API schemas, offline of any cluster.
-      # kind-cluster.yaml is a kind config, not a Kubernetes object, and has no schema.
+      # kind-cluster.yaml (a kind config) and airflow-values.yaml (Helm values) are not Kubernetes objects.
       - name: Kubernetes manifests (kubeconform)
         run: |
           curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz
-          git ls-files -z 'k8s/*.yaml' | grep -zv kind-cluster.yaml | xargs -0 ./kubeconform -strict -summary -kubernetes-version 1.32.0
+          git ls-files -z 'k8s/*.yaml' | grep -zvE 'kind-cluster.yaml|airflow-values.yaml' | xargs -0 ./kubeconform -strict -summary -kubernetes-version 1.32.0
 
   scripts:
     runs-on: ubuntu-latest

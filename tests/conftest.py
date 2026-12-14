@@ -4,10 +4,6 @@ import time
 
 import pytest
 
-# PySpark turns timestamps into Python datetimes in the machine's time zone; the tests expect UTC
-os.environ["TZ"] = "UTC"
-time.tzset()
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIXTURES = os.path.join(ROOT, "tests", "fixtures")
 # The repository root, the speed layer scripts (run from their own folder) and the API package "app"
@@ -18,7 +14,8 @@ for path in (ROOT, os.path.join(ROOT, "aviation_stack"), os.path.join(ROOT, "us_
 # collect() turns Spark timestamps into Python datetimes in the process's local zone, so on a
 # machine at UTC+7 a 08:00 window comes back as 15:00. Run the tests at UTC, as CI does.
 os.environ["TZ"] = "UTC"
-time.tzset()
+if hasattr(time, "tzset"):  # not on Windows, where Spark tests need WSL anyway
+    time.tzset()
 
 # Spark workers must run the same Python as the tests
 os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
