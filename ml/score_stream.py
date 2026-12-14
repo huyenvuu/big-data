@@ -19,7 +19,7 @@ batch. With --elasticsearch the rows also go to the index aero-delay-predictions
 flight again replaces its document.
 
 What happened to a flight often comes later than the message it is scored on: the replay sends a
-`departed` message, then a `landed` one with the arrival delay. A second query keeps, once per flight,
+`departed` message, then a `landed` one with the arrival delay. A second query keeps
 every message that carries an arrival delay and writes <output>/outcomes/batch_id=NNNNNNNN (flight_date,
 flight, origin, arrival_delay_minutes), which the dashboard joins to the predictions. With
 --elasticsearch the arrival delay is added to the flight's prediction document, as an upsert by the
@@ -295,9 +295,12 @@ def start_query(flights_df, output, checkpoint, model, lookups, about, trigger=N
     return writer.start()
 
 
-def arrivals(flights_df: DataFrame, watermark=window_stats.WATERMARK) -> DataFrame:
-    """The messages of flights() that carry an arrival delay, once per flight (key as window_stats)."""
-    return window_stats.deduplicated(flights_df.filter(F.col("arrival_delay").isNotNull()), watermark)
+def arrivals(flights_df: DataFrame) -> DataFrame:
+    """The messages of flights() that carry an arrival delay.
+
+    No watermark: event_time is the departure, and the landed message comes hours after it, so a
+    watermark on it would drop the arrivals of long flights."""
+    return flights_df.filter(F.col("arrival_delay").isNotNull())
 
 
 def outcomes(rows: DataFrame) -> DataFrame:
@@ -314,7 +317,8 @@ def outcome_writer(output, elasticsearch=None):
     """foreachBatch sink of the arrivals: one folder per micro-batch, overwritten if the batch is repeated."""
 
     def write(rows, batch_id):
-        found = outcomes(rows).persist()
+        # A message sent twice writes the same value again; the dashboard and the upsert keep one
+        found = outcomes(rows).dropDuplicates(["flight_date", "flight", "origin"]).persist()
         if not found.isEmpty():
             found.coalesce(1).write.mode("overwrite").parquet(
                 os.path.join(output, "outcomes", f"batch_id={batch_id:08d}"))
@@ -386,7 +390,7 @@ def main():
     checkpoint = args.checkpoint or os.path.join(args.output, "checkpoint")
     queries = [
         start_query(scheduled, args.output, checkpoint, model, lookups, about, trigger, args.elasticsearch, today),
-        start_outcome_query(arrivals(messages, args.watermark), args.output, checkpoint, trigger, args.elasticsearch),
+        start_outcome_query(arrivals(messages), args.output, checkpoint, trigger, args.elasticsearch),
     ]
     window_stats.follow(queries, os.path.join(args.output, "score_progress.jsonl"), args.duration)
     for query in queries:

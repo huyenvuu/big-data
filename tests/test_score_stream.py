@@ -131,7 +131,7 @@ def run_stream(spark, folder, model_folder, batches, elasticsearch=None, outcome
     queries = [score_stream.start_query(scheduled, output, checkpoint, model, tables, about, trigger, elasticsearch)]
     if outcomes:
         queries.append(score_stream.start_outcome_query(
-            score_stream.arrivals(rows, "30 minutes"), output, checkpoint, trigger, elasticsearch))
+            score_stream.arrivals(rows), output, checkpoint, trigger, elasticsearch))
     log = os.path.join(output, "score_progress.jsonl")
     score_stream.window_stats.follow(queries, log, duration=120)
     with open(log, encoding="utf-8") as f:
@@ -182,13 +182,21 @@ def test_the_arrival_delay_of_the_landed_message_is_kept_for_the_prediction(spar
     assert {f.name: f.dataType.simpleString() for f in found.schema.fields if f.name != "batch_id"} == {
         "flight_date": "date", "flight": "string", "origin": "string", "arrival_delay_minutes": "int"}
     day = dt.date(2025, 7, 19)
-    assert sorted(tuple(r) for r in found.select("flight_date", "flight", "origin", "arrival_delay_minutes").collect()) == [
-        (day, "DL1", "ATL", 12), (day, "DL2", "ATL", -4)]
-    assert sum(p["dropped_duplicates"] for p in progress if p["query"] == "flight_outcomes") == 1
+    rows_found = found.select("flight_date", "flight", "origin", "arrival_delay_minutes").collect()
+    assert sorted({tuple(r) for r in rows_found}) == [(day, "DL1", "ATL", 12), (day, "DL2", "ATL", -4)]
 
-    # Both go to the same documents: two predictions, then their arrival delays one by one
+    # Both go to the same documents: the two predictions once, the arrival delays batch by batch
     assert [index for index, _ in sent] == ["aero-delay-predictions"] * 3
-    assert sorted(count for _, count in sent) == [1, 1, 2]
+    assert sorted(count for _, count in sent) == [1, 2, 2]
+
+
+def test_an_arrival_long_after_the_departure_is_not_dropped_as_late(spark, tmp_path, model_folder, sent):
+    departed, landed = lifecycle(1, 800)
+    # Departures hours later move the watermark past DL1's departure before its landed message comes
+    batches = [[departed, lifecycle(2, 1800)[0]], [lifecycle(3, 1900)[0]], [landed]]
+    output, _ = run_stream(spark, tmp_path, model_folder, batches, outcomes=True)
+    found = spark.read.parquet(os.path.join(output, "outcomes")).collect()
+    assert [(r["flight"], r["arrival_delay_minutes"]) for r in found] == [("DL1", 12)]
 
 
 @pytest.fixture(scope="module")
