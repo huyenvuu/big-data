@@ -11,7 +11,8 @@ The manifest goes last, so a month whose copy was cut off has no manifest in HDF
 copied again on the next run; `hdfs dfs -put` itself writes to a ._COPYING_ file first.
 The file is streamed through kubectl, which avoids the Windows path problems of kubectl cp.
 
-Runs on your own machine (not in the cluster). Needs kubectl and the cluster from k8s/cluster.sh.
+Runs on your own machine through kubectl, or with --in-cluster under spark-submit in a pod that
+mounts the master folders (the Airflow DAG aero_batch_hdfs), which copies with Hadoop's FileSystem.
 
 Usage:
   python -m batch.hdfs_sync --master out/history            # copy what is missing
@@ -22,6 +23,8 @@ import argparse
 import logging
 import os
 import subprocess
+
+from batch import fs
 
 logger = logging.getLogger(__name__)
 
@@ -73,13 +76,52 @@ def sync(master, dry_run=False):
     return missing
 
 
+def sync_in_cluster(spark, masters, target=fs.HDFS + HDFS_HISTORY):
+    """sync() without kubectl, for several master folders. Fails unless every month ends up in target."""
+    wanted = {}
+    for master in masters:
+        if os.path.isdir(os.path.join(master, "manifest")):
+            wanted.update({month: master for month in local_months(master)})
+
+    def present():
+        return {n[:-5] for n in fs.list_names(spark, fs.join(target, "manifest")) if n.endswith(".json")}
+
+    missing = sorted(set(wanted) - present())
+    logger.info("%d of %d months missing in %s", len(missing), len(wanted), target)
+    for folder in ("flights", "manifest"):
+        fs.makedirs(spark, fs.join(target, folder))
+    for month in missing:
+        parquet = os.path.join(wanted[month], "flights", f"{month}.parquet")
+        if not os.path.exists(parquet):
+            logger.warning("%s has a manifest but no Parquet file, skipped", month)
+            continue
+        # The manifest goes last, as in sync()
+        fs.upload(spark, parquet, fs.join(target, "flights", f"{month}.parquet"))
+        fs.upload(spark, os.path.join(wanted[month], "manifest", f"{month}.json"),
+                  fs.join(target, "manifest", f"{month}.json"))
+        logger.info("%s copied", month)
+    left = sorted(set(wanted) - present())
+    if left:
+        raise RuntimeError(f"{len(left)} months are not in {target}: {left[:10]}")
+    return missing
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description="Copy new months of the master dataset into HDFS")
-    parser.add_argument("--master", required=True, help="Local master dataset folder (flights/ and manifest/)")
+    parser.add_argument("--master", required=True, action="append",
+                        help="Local master dataset folder (flights/ and manifest/); repeat with --in-cluster")
+    parser.add_argument("--in-cluster", action="store_true", help="Copy with Spark's Hadoop client, not kubectl")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
-    sync(args.master, args.dry_run)
+    if args.in_cluster:
+        from pyspark.sql import SparkSession
+
+        spark = SparkSession.builder.appName("aero-hdfs-sync").getOrCreate()
+        sync_in_cluster(spark, args.master)
+        spark.stop()
+    else:
+        sync(args.master[0], args.dry_run)
 
 
 if __name__ == "__main__":

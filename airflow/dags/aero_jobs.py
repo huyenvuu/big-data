@@ -126,3 +126,66 @@ BATCH_STEPS = {
 # No "nothing to do" exit code: spec v2 8.3 proposed exit 2 -> skipped, but argparse and most CLIs
 # exit 2 on a usage error, so a typo in absorb's arguments would skip the rest of the cycle and the run
 # would still be green. Whether there is work is decided once, by compute_boundary + has_new_days.
+
+
+# aero_batch_hdfs: the batch layer on HDFS (was flow/batch_hdfs_flow.py, run by Prefect)
+HADOOP_IMAGE = "aero-hadoop:3.3.6"  # apache/hadoop + Python 3 (k8s/hadoop-python.Dockerfile)
+MR_INPUT = f"{HDFS}/mr/input/flights_csv"
+MR_OUTPUT = f"{HDFS}/mr/output/batch_daily"
+CANDIDATE = "/shared/delay_model_new"
+RESOURCES["train"] = {"requests": {"cpu": "1", "memory": "2Gi"}, "limits": {"memory": "7Gi"}}
+
+# The folders the jobs write to, open to the Spark user as k8s/archiver.sh and k8s/mapreduce.sh leave them
+PREPARE_HDFS = """set -e
+hdfs dfs -mkdir -p /history/flights /history/manifest /raw/aviation /master/aviation /checkpoints/archiver /views /mr/input /mr/output
+hdfs dfs -chmod 777 /history /history/flights /history/manifest /checkpoints
+hdfs dfs -chmod -R 777 /raw /master /checkpoints/archiver /views /mr
+"""
+
+# The job of k8s/mapreduce.yaml; mapper.py and reducer.py come from the ConfigMap mr-scripts (k8s/airflow.sh up)
+MAPREDUCE = f"""set -e
+hdfs dfs -rm -r -f -skipTrash {MR_OUTPUT}
+hadoop jar /opt/hadoop/share/hadoop/tools/lib/hadoop-streaming-3.3.6.jar \\
+  -D mapreduce.framework.name=local \\
+  -D mapreduce.job.name=aero-mr-batch-daily \\
+  -D mapreduce.job.reduces=1 \\
+  -D mapreduce.task.io.sort.mb=64 \\
+  -files /scripts/mapper.py,/scripts/reducer.py \\
+  -mapper "python3 mapper.py" \\
+  -combiner "python3 reducer.py combine" \\
+  -reducer "python3 reducer.py" \\
+  -input {MR_INPUT} -output {MR_OUTPUT}
+"""
+
+
+def local_spark_command(app, args, cores=1, memory="1g"):
+    """spark-submit with no executors: the pod does all the work."""
+    words = [f"{APP_ROOT}/{app}", *args]
+    return ["bash", "-c", f"exec /opt/spark/bin/spark-submit --master local[{cores}] --driver-memory {memory} "
+            + " ".join(shlex.quote(x) for x in words)]
+
+
+def hdfs_steps():
+    """task_id -> (command, pod resources), in the order they run. The hadoop pods are not here."""
+    topic = "{{ params.topic }}"
+    return {
+        "archive": (spark_command("batch/archiver.py", [
+            "--bootstrap", BOOTSTRAP, "--topic", topic, "--output", f"{HDFS}/raw/aviation",
+            "--checkpoint", f"{HDFS}/checkpoints/archiver", "--available-now"], executors=1), "spark"),
+        "compact": (spark_command("batch/compact_raw.py", [
+            "--raw", f"{HDFS}/raw/aviation/{topic}", "--master", f"{HDFS}/master/aviation"], executors=1), "spark"),
+        "add_new_months": (python_command("batch.ingest_history", bts_monthly_args()), "python"),
+        "sync_to_hdfs": (local_spark_command("batch/hdfs_sync.py", [
+            "--in-cluster", "--master", "/data/history", "--master", BTS_INCOMING]), "python"),
+        "batch_views": (spark_command("serving/local_serving.py", [
+            "--master", f"{HDFS}/history", "--speed", "/shared/no-speed-data", "--output", f"{HDFS}/views"]), "spark"),
+        "export_csv": (spark_command("mapreduce/export_csv.py", [
+            "--master", f"{HDFS}/history", "--output", MR_INPUT]), "spark"),
+        "compare": (spark_command("mapreduce/compare.py", [
+            "--input", MR_INPUT, "--mr-output", MR_OUTPUT, "--views", f"{HDFS}/views",
+            "--report", "/shared/mr/compare.json"]), "spark"),
+        "train_model": (local_spark_command("ml/delay_prediction.py", [
+            "--master", f"{HDFS}/history", "--output", CANDIDATE], cores=4, memory="5g"), "train"),
+        "promote_model": (python_command("ml.registry", [
+            "promote", "--candidate", CANDIDATE, "--registry", "/shared/model_registry"]), "python"),
+    }

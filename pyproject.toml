@@ -11,14 +11,12 @@ dependencies = [
     "kafka-python==2.2.15",
     "matplotlib==3.10.8",
     "pandas==2.3.3",
-    "prefect==3.4.24",
-    "importlib-metadata>=4.4",  # Prefect 3.4.24 imports it but does not require it on Python 3.10
     "pyspark==3.5.4",
     "python-dotenv==1.1.1",
     "pyarrow==14.0.1",
     "requests==2.32.5",
     "seaborn==0.13.2",
-    "fastapi>=0.119.1,<0.120",  # newer releases break the Prefect 3.4.24 server
+    "fastapi>=0.119.1,<0.120",
     "numpy<2.0",
     "uvicorn>=0.40.0",
     "lightgbm==4.5.0",

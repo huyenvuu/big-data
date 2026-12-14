@@ -15,7 +15,7 @@ import shutil
 
 # NOTE [THỐNG NHẤT TÊN]: địa chỉ NameNode và các thư mục trên HDFS mà cả nhóm dùng chung.
 # Nếu nhóm đổi tên service/namespace trong k8s/hdfs.yaml hoặc đổi cấu trúc thư mục, sửa ở đây
-# và trong k8s/batch-layer.sh, k8s/mapreduce.sh, flow/batch_hdfs_flow.py.
+# và trong k8s/batch-layer.sh, k8s/mapreduce.sh, airflow/dags/aero_jobs.py.
 #   /history/flights, /history/manifest  master dataset BTS (do k8s/hdfs-load.yaml nạp lần đầu)
 #   /raw/aviation/<topic>                dữ liệu thô từ Kafka do batch/archiver.py ghi
 #   /master/aviation/dt=YYYY-MM-DD       dữ liệu Kafka đã gộp file theo ngày (batch/compact_raw.py)
@@ -63,6 +63,12 @@ def makedirs(spark, path):
         return
     fs, p = _hadoop(spark, path)
     fs.mkdirs(p)
+
+
+def upload(spark, local_path, path):
+    """Copy a local file to path, over what is there."""
+    fs, p = _hadoop(spark, path)
+    fs.copyFromLocalFile(False, True, spark._jvm.org.apache.hadoop.fs.Path(os.path.abspath(local_path)), p)
 
 
 def replace_dir(spark, staging, final):

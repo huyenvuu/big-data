@@ -44,7 +44,7 @@ flowchart LR
 
 | Layer | What it does | Code |
 |---|---|---|
-| Batch | Keeps the full history and recomputes the batch views; new months are added monthly | `batch/`, `us_bearu_monthly/`, `flow/` |
+| Batch | Keeps the full history and recomputes the batch views; new months are added monthly | `batch/`, `us_bearu_monthly/`, `airflow/` |
 | Speed | Replayed BTS flights through Kafka into windowed statistics; the delay probability of each replayed flight; the API into BigQuery (`spark_consumer.py`) is the cloud variant, never run | `streaming/`, `aviation_stack/`, `ml/score_stream.py` |
 | Serving | Views defined once in SQL, for BigQuery and Spark | `us_bearu_monthly/app/sql/`, `serving/` |
 | Analysis | Charts over the whole history, abnormal cancellation days, arrival delay prediction; model versions kept in a registry | `analytics/`, `ml/` |
@@ -285,9 +285,8 @@ docker run -p 8501:8501 -v "$PWD/out:/out" \
     -e AERO_KIBANA_URL="http://localhost:5601/app/dashboards#/view/aero-speed-layer" aero-dashboard
 ```
 
-The monthly flow can also train the model again and let the registry decide whether to use it:
-add `--retrain-model out/delay_model_new --registry out/model_registry` to `flow.batch_recompute_flow`.
-The flow does not train the second model, and the registry judges a version by the first one only.
+On the cluster, the monthly Airflow DAG `aero_batch_hdfs` can also train the model again and let the
+registry decide whether to use it: trigger it with `retrain` on. It does not train the second model, and the registry judges a version by the first one only.
 
 ### The two delay models
 
@@ -355,7 +354,7 @@ thing, one version was kept.
 |---|---|---|
 | `huy` (huynt119) | LightGBM same-day model, model registry, stream scoring, Elasticsearch and Kibana, dashboard changes, `run_local.sh`, more CI checks | The delay probability is computed for each replayed flight, and Kibana can show the stream's results |
 | `feat_trung` (Trung Nguyen) | Kind cluster split into zones, Airflow, FAA poller, lifecycle replay, Kafka experiments | A flight is replayed as `departed` and then `landed` or `diverted` (`cancelled` alone), not as one message; Airflow has DAGs for the replay, API polling, BTS downloads and the batch cycle (two steps of which only print their command so far) |
-| `huyen` (Huyen Vu) | Kafka archiver to HDFS, compaction, MapReduce, HDFS batch flow (Prefect) | New: the stream is archived in HDFS, and MapReduce checks the Spark batch view |
+| `huyen` (Huyen Vu) | Kafka archiver to HDFS, compaction, MapReduce, HDFS batch flow | New: the stream is archived in HDFS, and MapReduce checks the Spark batch view |
 | `havn` (losttee) | CAP theorem test on three Cassandra nodes (`cap/`) | New |
 
 Changed while merging, so that the parts work together:
@@ -366,7 +365,7 @@ Changed while merging, so that the parts work together:
 - Fixed: the Kibana node port and Elasticsearch memory on the cluster, tests failing to load on
   Windows, the live mode of `run_local.sh`, and the manifest check in CI.
 
-Still open: Airflow and Prefect are both in the repository.
+Airflow is the only scheduler: the Prefect flows became the DAG `aero_batch_hdfs`.
 
 ## License
 

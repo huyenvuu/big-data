@@ -1,4 +1,4 @@
-"""New BTS months into /shared/bts, once a month (replaces flow/batch_recompute_flow.py's download).
+"""New BTS months into /shared/bts, once a month.
 
 BTS publishes month M late in month M+2, so the run on the 28th asks for every month from
 params.start to two months back (`ingest_history --end latest`). Months already in the folder are

@@ -82,6 +82,20 @@ admin() { # the CLI asks for the password when -p is not given: it comes on stdi
     -u admin -r Admin -f AERO -l Admin -e admin@aero.invalid 2>&1 | grep -E 'created|exists|rror' || true
 }
 
+# shellcheck source=k8s/images.sh
+source k8s/images.sh
+
+hadoop() { # what the MapReduce step of aero_batch_hdfs runs on
+  local workers
+  docker image inspect aero-hadoop:3.3.6 >/dev/null 2>&1 ||
+    docker build -t aero-hadoop:3.3.6 - <k8s/hadoop-python.Dockerfile
+  workers="$("$KIND" get nodes --name aero | grep worker)"
+  # shellcheck disable=SC2086 # one argument per worker
+  load_image aero-hadoop:3.3.6 $workers
+  "${K[@]}" -n aero create configmap mr-scripts --from-file=mapreduce/mapper.py --from-file=mapreduce/reducer.py \
+    --dry-run=client -o yaml | "${K[@]}" apply -f - >/dev/null
+}
+
 sidecar() { # each worker pulls it once (`kind load` fails on this multi-platform image)
   local node
   for node in $("$KIND" get nodes --name aero | grep worker); do
@@ -111,6 +125,7 @@ up() {
   helm repo list 2>/dev/null | grep -q '^apache-airflow' || helm repo add apache-airflow https://airflow.apache.org
   helm repo update apache-airflow >/dev/null
   sidecar
+  hadoop
   "${HELM[@]}" upgrade --install airflow apache-airflow/airflow --version "$CHART_VERSION" \
     -f k8s/airflow-values.yaml -f <(connection_values) --wait --timeout 15m --hide-notes
   pools

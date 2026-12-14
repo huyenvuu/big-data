@@ -96,3 +96,22 @@ def test_only_spark_tasks_get_the_account_with_api_rights():
     assert aero_jobs.service_account("python") == "aero-task"
     assert aero_jobs.service_account("spark") == aero_jobs.SPARK_CONF[
         "spark.kubernetes.authenticate.driver.serviceAccountName"]
+
+
+def test_the_hdfs_batch_layer_keeps_the_steps_of_the_flow():
+    steps = aero_jobs.hdfs_steps()
+    for task_id, (command, resources) in steps.items():
+        assert command and resources in aero_jobs.RESOURCES, task_id
+    archive = steps["archive"][0][2]
+    assert "batch/archiver.py" in archive and "--available-now" in archive
+    sync = steps["sync_to_hdfs"][0][2]
+    assert "--master local[1]" in sync and "--in-cluster --master /data/history --master /shared/bts" in sync
+    assert steps["promote_model"][0][:3] == ["python3", "-m", "ml.registry"]
+
+
+def test_mapreduce_in_airflow_is_the_job_of_the_manifest():
+    manifest = (Path(__file__).resolve().parents[1] / "k8s" / "mapreduce.yaml").read_text(encoding="utf-8")
+    for line in aero_jobs.MAPREDUCE.splitlines():
+        option = line.strip().rstrip(" \\")
+        if option.startswith(("-D ", "-files", "-mapper", "-combiner", "-reducer")):
+            assert option in manifest, option

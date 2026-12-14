@@ -64,7 +64,7 @@ The job is not part of the VM deployment.
 | Where | How |
 |---|---|
 | Google Cloud | Cloud Scheduler calls `POST /api/v1/us_bearu/collect-data/next` on the 20th of each month. It loads newly published months (at most 3 per run) and rebuilds the serving layer. Create the job with `setup/schedule_batch.sh`. |
-| Anywhere else | `python -m flow.batch_recompute_flow ...` (Prefect). `--once` runs now; without it the flow is served on `--cron`. |
+| Kind cluster with HDFS | The Airflow DAG `aero_batch_hdfs`, monthly (`airflow/dags/aero_batch_hdfs.py`). |
 
 Loading a month that is already in `flights_raw` does nothing, so reruns do not duplicate rows.
 

@@ -13,7 +13,7 @@ batch layer can recompute everything from them later.
     readers never see a batch twice.
 
 Run it on a schedule with --available-now (read what is in the topic, then stop; this is what
-the Prefect flow does) or continuously without it. batch/compact_raw.py then merges the many
+the Airflow DAG aero_batch_hdfs does) or continuously without it. batch/compact_raw.py then merges the many
 small files of each day into one.
 
 Usage (on the cluster, see k8s/archiver.sh):

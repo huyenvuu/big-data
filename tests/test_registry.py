@@ -64,25 +64,6 @@ def test_the_version_in_use_is_not_promoted_again(tmp_path):
     assert (again["promoted"], again["reason"]) == (False, "already in use")
 
 
-def test_the_scheduled_flow_retrains_and_asks_the_registry(tmp_path, monkeypatch):
-    from prefect.logging import disable_run_logger
-
-    from flow import batch_recompute_flow as flow
-
-    ran = []
-    monkeypatch.setattr(flow.subprocess, "run", lambda command, check: ran.append(command))
-    flow.retrain_model.fn("/out/history", "/out/candidate")
-    assert ran[0][1:] == ["-m", "ml.delay_prediction", "--master", "/out/history", "--output", "/out/candidate"]
-    with disable_run_logger():  # the task's body, run without a Prefect server
-        row = flow.promote_model.fn(trained(tmp_path / "a", "v1", 0.65), str(tmp_path / "registry"))
-    assert row["promoted"] and registry.current(str(tmp_path / "registry")) == "v1"
-
-    monkeypatch.setattr("sys.argv", ["flow", "--master", "m", "--speed", "s", "--serving", "v", "--once",
-                                     "--retrain-model", "/out/candidate"])
-    with pytest.raises(SystemExit):  # a model trained with no registry to judge it is refused
-        flow.main()
-
-
 def test_a_model_without_a_version_is_refused(tmp_path):
     folder = tmp_path / "old"
     trained(folder, "", 0.65)
