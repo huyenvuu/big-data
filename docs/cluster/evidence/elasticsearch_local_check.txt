@@ -1,0 +1,22 @@
+Elasticsearch sink of streaming/window_stats.py, checked on 10 December 2026 against the Elasticsearch 8.19.25
+of elasticsearch/docker-compose.yml (one node, Docker Desktop on WSL2), not on the kind cluster.
+
+Input: the 21,468 flights of 19 July 2024 from out/history, as replay messages, in 8 files read one per
+micro-batch (Spark local[4], file source instead of Kafka), plus the end marker. Baseline for alerts: routes
+of 2021-2023 from the master dataset. Connector: elasticsearch-spark-30_2.12-8.19.25.jar.
+
+21,468 messages for 2024-07-19
+run 1: 38 s, documents {'aero-airport-windows': 3309, 'aero-airline-windows': 468, 'aero-alerts': 553}
+run 2 (same flights, new checkpoint): 16 s, documents {'aero-airport-windows': 3309, 'aero-airline-windows': 468, 'aero-alerts': 553}
+windows in the Parquet output of run 1 (without the marker): {'airport_windows': 3309, 'airline_windows': 468, 'alerts': 553}
+airport windows, Elasticsearch vs batch: {'windows': 3309, 'windows_that_differ': 0, 'batch_flights': 21468, 'stream_flights': 21468, 'windows_over_counted': 0}
+airline windows, Elasticsearch vs batch: {'windows': 468, 'windows_that_differ': 0, 'batch_flights': 64404, 'stream_flights': 64404, 'windows_over_counted': 0}
+document ATL|2024-07-19 08:00:00: {"window_start": 1721376000000, "window_end": 1721379600000, "origin": "ATL", "flights": 49, "cancelled": 31, "departures": 18, "delayed15": 15, "avg_delay_minutes": 40.5, "max_delay_minutes": 102, "delay15_rate": 0.8333333333333334, "cancel_rate": 0.6326530612244898}
+
+Key of aero-delay-predictions (flight_date, flight, origin): 21,468 distinct keys for the 21,468 flights of the day.
+
+Kibana (elasticsearch/setup.sh): 4 index templates, "successCount":10 saved objects (4 data views, 5 Lens charts,
+1 dashboard). A headless Chromium (Playwright 1.49) opened the dashboard: all 5 panels finished rendering without
+an error; with the Airport control set to ATL the airport panels and the alerts table show ATL only, the airline
+panel is unchanged. The prediction panel had stand-in documents (route delay rates, not the model) for that
+check only; they were deleted before the screenshot, which therefore shows "No results found" there.

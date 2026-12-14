@@ -36,7 +36,17 @@ jobs:
         run: uvx ruff check .
 
       - name: Shell scripts (shellcheck)
-        run: shellcheck -S warning $(git ls-files '*.sh')
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck -S warning
+
+      - name: Workflows (actionlint)
+        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7 -color
+
+      # Kubernetes manifests against the API schemas, offline of any cluster.
+      # kind-cluster.yaml is a kind config, not a Kubernetes object, and has no schema.
+      - name: Kubernetes manifests (kubeconform)
+        run: |
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz | tar xz
+          git ls-files -z 'k8s/*.yaml' | grep -zv kind-cluster.yaml | xargs -0 ./kubeconform -strict -summary -kubernetes-version 1.32.0
 
   scripts:
     runs-on: ubuntu-latest
@@ -49,4 +59,16 @@ jobs:
       - name: Build the images
         run: |
           docker build -t aero-api us_bearu_monthly
-          docker build -t aero-dashboard dashboard
+          docker build -f dashboard/dockerfile -t aero-dashboard .
+
+      # The dashboard image must start with no results at all, and import the delay model
+      - name: Start the dashboard image
+        run: |
+          docker run -d --name dashboard -p 8501:8501 aero-dashboard
+          for _ in $(seq 30); do
+            curl -fs http://localhost:8501/_stcore/health && break
+            sleep 2
+          done
+          docker exec dashboard python -c "from ml.portable import load"
+          curl -fs http://localhost:8501/_stcore/health
+          docker logs dashboard 2>&1 | tail -20

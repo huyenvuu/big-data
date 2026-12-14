@@ -12,12 +12,14 @@ A window is written when the watermark passes its end. Each micro-batch writes i
 folder and overwrites it if Spark runs the batch again after a failure, so a restart from
 the checkpoint does not duplicate results. With --cassandra the same rows also go to the
 tables of streaming/cassandra_schema.cql, where writing a window again replaces it.
+With --elasticsearch they go to the indices of streaming/es_sink.py, for Kibana, also by key.
 
 Usage:
   python -m streaming.window_stats --topic aviation.replay --output /out/stream \
       --baseline /out/serving/batch_route
-Needs the package org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.4, and for --cassandra
-com.datastax.spark:spark-cassandra-connector-assembly_2.12:3.5.1.
+Needs the package org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.4, for --cassandra
+com.datastax.spark:spark-cassandra-connector-assembly_2.12:3.5.1, and for --elasticsearch
+org.elasticsearch:elasticsearch-spark-30_2.12:8.19.25.
 """
 
 import argparse
@@ -30,6 +32,7 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
 from aviation_stack.flight_schema import load_us_airports, parse_events
+from streaming.es_sink import WINDOW_INDEX, to_elasticsearch
 from streaming.replay import MARKER, TOPIC
 
 logger = logging.getLogger(__name__)
@@ -126,10 +129,17 @@ def to_cassandra(rows: DataFrame, table):
     rows.write.format("org.apache.spark.sql.cassandra").options(keyspace=KEYSPACE, table=table).mode("append").save()
 
 
-def batch_writer(output, name, baseline=None, cassandra=False):
+def to_search(rows: DataFrame, name, address):
+    """The rows of one query to its Elasticsearch index, without the replay's end marker, which is not a place."""
+    key = "airline" if name == "airline_windows" else "origin"
+    to_elasticsearch(rows.filter(F.col(key) != MARKER), WINDOW_INDEX[name], address)
+
+
+def batch_writer(output, name, baseline=None, cassandra=False, elasticsearch=None):
     """foreachBatch sink: one folder per micro-batch, overwritten if the batch is repeated.
 
-    With cassandra, the rows also go to the table of the same name.
+    With cassandra, the rows also go to the table of the same name; with elasticsearch
+    (host:port), to the index of that query.
     """
 
     def write(rows, batch_id):
@@ -139,24 +149,28 @@ def batch_writer(output, name, baseline=None, cassandra=False):
             rows.coalesce(1).write.mode("overwrite").parquet(os.path.join(output, name, folder))
             if cassandra:
                 to_cassandra(rows, name)
+            if elasticsearch:
+                to_search(rows, name, elasticsearch)
             if baseline is not None:
                 found = alerts(rows, baseline)
                 if not found.isEmpty():
                     found.coalesce(1).write.mode("overwrite").parquet(os.path.join(output, "alerts", folder))
                     if cassandra:
                         to_cassandra(found, "alerts")
+                    if elasticsearch:
+                        to_search(found, "alerts", elasticsearch)
         rows.unpersist()
 
     return write
 
 
-def start_queries(flights, output, checkpoint, baseline=None, trigger=None, cassandra=False):
+def start_queries(flights, output, checkpoint, baseline=None, trigger=None, cassandra=False, elasticsearch=None):
     """Start both windowed queries. trigger is the keyword arguments of DataStreamWriter.trigger."""
     queries = []
     for name, build, usual in (("airport_windows", airport_windows, baseline), ("airline_windows", airline_windows, None)):
         writer = (
             build(flights).writeStream.queryName(name).outputMode("append")
-            .foreachBatch(batch_writer(output, name, usual, cassandra))
+            .foreachBatch(batch_writer(output, name, usual, cassandra, elasticsearch))
             .option("checkpointLocation", os.path.join(checkpoint, name))
         )
         if trigger:
@@ -226,6 +240,7 @@ def main():
     parser.add_argument("--available-now", action="store_true", help="Process what is in the topic, then stop")
     parser.add_argument("--duration", type=int, default=0, help="Stop after this many seconds")
     parser.add_argument("--cassandra", help="Cassandra host that serves the results as well")
+    parser.add_argument("--elasticsearch", help="host:port of an Elasticsearch that serves the results to Kibana")
     args = parser.parse_args()
 
     builder = (
@@ -255,7 +270,7 @@ def main():
     trigger = {"availableNow": True} if args.available_now else {"processingTime": args.trigger}
     queries = start_queries(
         flights, args.output, args.checkpoint or os.path.join(args.output, "checkpoint"), baseline, trigger,
-        bool(args.cassandra),
+        bool(args.cassandra), args.elasticsearch,
     )
     follow(queries, os.path.join(args.output, "progress.jsonl"), args.duration)
     for query in queries:

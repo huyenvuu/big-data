@@ -368,6 +368,39 @@ The Stream tab then shows the latest windows of the chosen airport, read from on
 keys and idempotent writes. It does not show replication, consistency levels, quorums or the CAP
 trade-off, which need several nodes; we have not tested them.
 
+## Elasticsearch and Kibana
+
+A second serving store for the same windows, for Kibana: `streaming/window_stats.py --elasticsearch
+host:port` writes airport windows, airline windows and alerts to the indices `aero-airport-windows`,
+`aero-airline-windows` and `aero-alerts` (and `ml/score_stream.py` writes `aero-delay-predictions`). Each
+document's id is its key (airport or airline and window start), and writes are upserts, so a micro-batch
+written again replaces its documents. The replay's end marker (`ZZZ`) is left out of the indices.
+
+**Checked on one machine, not on the cluster.** On 10 December Elasticsearch 8.19.25 and Kibana ran from
+`elasticsearch/docker-compose.yml`; Spark ran locally with the connector, reading the flights of 19 July
+2024 from files instead of Kafka ([evidence/elasticsearch_local_check.txt](evidence/elasticsearch_local_check.txt)):
+
+| | Airport windows | Airline windows | Alerts |
+|---|---|---|---|
+| Documents after the first run | 3,309 | 468 | 553 |
+| After the same flights again, new checkpoint | 3,309 | 468 | 553 |
+| Windows in the Parquet output | 3,309 | 468 | 553 |
+| Differ from the batch computation | 0 | 0 | |
+
+`bash elasticsearch/setup.sh` loads the index templates and imports the dashboard (4 data views, 5 charts).
+A headless browser opened it and every chart rendered; with the airport control on ATL:
+
+![Kibana dashboard, ATL on 19 July 2024](screenshots/kibana_dashboard.png)
+
+The prediction chart is empty in this screenshot: no delay model had scored the stream yet. Times are each
+airport's local clock, as in the rest of the speed layer (`setup.sh` sets Kibana to show UTC, which is how
+they are labelled).
+
+Not yet run: `bash k8s/mode.sh elk` and `ELASTIC=1 bash k8s/stream-demo.sh` on the kind cluster
+(`k8s/elk.yaml`, Kibana on port-forward `svc/kibana 5601` or `aero-control-plane:30561` from the kind network),
+and `streaming/verify.py --elasticsearch` inside the cluster. Elasticsearch has one node and no replica:
+like Cassandra here, it shows the data model and idempotent writes, not replication.
+
 ## Memory
 
 All of this runs in a 7.66 GB Docker VM on a machine with 15.8 GB. Memory, not CPU, decided what we
@@ -394,4 +427,5 @@ are slower than they would be with more memory.
 * Separate machines: no network between nodes, no machine failures, no real data locality.
 * A highly available NameNode or Kafka controller quorum beyond a pod failure.
 * Cassandra replication and consistency.
+* Elasticsearch and Kibana on the cluster: they were checked with Docker Compose on one machine only.
 * A cloud deployment. The Google Cloud scripts in the repository have not been run on a real project.

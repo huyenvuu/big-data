@@ -1,0 +1,23 @@
+{
+  "index_patterns": ["aero-delay-predictions"],
+  "priority": 100,
+  "template": {
+    "settings": {"number_of_shards": 1, "number_of_replicas": 0},
+    "mappings": {
+      "properties": {
+        "flight_date": {"type": "date"},
+        "flight": {"type": "keyword"},
+        "airline": {"type": "keyword"},
+        "origin": {"type": "keyword"},
+        "dest": {"type": "keyword"},
+        "scheduled_departure": {"type": "date"},
+        "delay_probability": {"type": "double"},
+        "predicted_delayed": {"type": "integer"},
+        "arrival_delay_minutes": {"type": "integer"},
+        "model": {"type": "keyword"},
+        "model_version": {"type": "keyword"},
+        "scored_at": {"type": "date"}
+      }
+    }
+  }
+}
