@@ -346,6 +346,28 @@ reads, with no BigQuery and no billing. Steps and chart layout: [looker/README.m
 
 `report.pdf` and `slides.pdf` describe an earlier version of the project.
 
+## What this branch merges
+
+`integrate/best-of` puts the work of four branches on top of the old `main`. Where two did the same
+thing, one version was kept.
+
+| From | Taken | Compared with the old `main` |
+|---|---|---|
+| `huy` (huynt119) | LightGBM same-day model, model registry, stream scoring, Elasticsearch and Kibana, dashboard changes, `run_local.sh`, more CI checks | The delay probability is computed for each replayed flight, and Kibana can show the stream's results |
+| `feat_trung` (Trung Nguyen) | Kind cluster split into zones, Airflow, FAA poller, lifecycle replay, Kafka experiments | A flight is replayed as `departed` and then `landed` or `diverted` (`cancelled` alone), not as one message; Airflow has DAGs for the replay, API polling, BTS downloads and the batch cycle (two steps of which only print their command so far) |
+| `huyen` (Huyen Vu) | Kafka archiver to HDFS, compaction, MapReduce, HDFS batch flow (Prefect) | New: the stream is archived in HDFS, and MapReduce checks the Spark batch view |
+| `havn` (losttee) | CAP theorem test on three Cassandra nodes (`cap/`) | New |
+
+Changed while merging, so that the parts work together:
+
+- The lifecycle replay sends the aircraft registration, which the same-day model needs.
+- Stream scoring has a second query that records arrival delays from the `landed` messages, and the
+  dashboard joins them to the predictions. Without it there was nothing to compare the predictions with.
+- Fixed: the Kibana node port and Elasticsearch memory on the cluster, tests failing to load on
+  Windows, the live mode of `run_local.sh`, and the manifest check in CI.
+
+Still open: Airflow and Prefect are both in the repository.
+
 ## License
 
 See [LICENSE](LICENSE).
