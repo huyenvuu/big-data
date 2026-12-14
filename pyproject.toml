@@ -26,6 +26,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest==8.3.4",
+    "pyyaml==6.0.4",  # tests/test_k8s_manifests.py
     "ruff>=0.6",
     "streamlit==1.40.2",  # the dashboard tests; the same versions as dashboard/requirements.txt
     "altair==5.5.0",
