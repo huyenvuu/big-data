@@ -15,6 +15,11 @@ for path in (ROOT, os.path.join(ROOT, "aviation_stack"), os.path.join(ROOT, "us_
     if path not in sys.path:
         sys.path.insert(0, path)
 
+# collect() turns Spark timestamps into Python datetimes in the process's local zone, so on a
+# machine at UTC+7 a 08:00 window comes back as 15:00. Run the tests at UTC, as CI does.
+os.environ["TZ"] = "UTC"
+time.tzset()
+
 # Spark workers must run the same Python as the tests
 os.environ.setdefault("PYSPARK_PYTHON", sys.executable)
 os.environ.setdefault("PYSPARK_DRIVER_PYTHON", sys.executable)

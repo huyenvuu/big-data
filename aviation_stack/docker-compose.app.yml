@@ -48,6 +48,10 @@ services:
     env_file: .env
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      # the VM stack reads aviation.flights; the kind cluster uses aviation.api
+      KAFKA_TOPIC: aviation.flights
+      # as before; whether the free plan serves HTTPS is unchecked (exit code 4 if it refuses)
+      AVIATIONSTACK_SCHEME: http
     depends_on:
       topic-init:
         condition: service_completed_successfully

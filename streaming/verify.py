@@ -17,7 +17,7 @@ from pyspark.sql import functions as F
 
 from aviation_stack.flight_schema import load_us_airports, parse_events
 from streaming import es_sink, window_stats
-from streaming.replay import MARKER, read_events
+from streaming.replay import MARKER, first_events
 
 COUNTS = ["flights", "cancelled", "departures", "delayed15"]
 
@@ -69,7 +69,7 @@ def main():
         builder = builder.config("spark.cassandra.connection.host", args.cassandra)
     spark = builder.getOrCreate()
     spark.sparkContext.setLogLevel("ERROR")
-    messages = [m for _, m in read_events(args.master, args.start, args.end or args.start)]
+    messages = first_events(args.master, args.start, args.end or args.start)
     actual = spark.read.parquet(os.path.join(args.output, "airport_windows"))
     airports = expected_windows(spark, messages)
     result = compare(airports, actual)

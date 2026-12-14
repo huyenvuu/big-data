@@ -1,15 +1,18 @@
 # AERO: Air Traffic Exploration & Real-time Orchestration
 
 A lambda-architecture pipeline for US domestic flights: 236.2 million flights from October 1987
-to September 2026 in the batch layer, a Kafka and Spark Structured Streaming speed layer, and a
-serving layer that joins the two.
+to September 2026. The batch layer holds the months up to June 2026; the last three months are
+replayed through Kafka as the stream of a Spark Structured Streaming speed layer; a serving layer
+joins the two.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     BTS["BTS monthly files<br/>(1990-1999: Harvard Dataverse)"]
+    HOLD["BTS months after the master<br/>(2026-07 to 2026-09)"]
     API["AviationStack API"]
+    FAA["FAA NAS Status"]
 
     subgraph batch["Batch layer"]
         MASTER[("Master dataset<br/>Parquet / BigQuery flights_raw")]
@@ -28,7 +31,8 @@ flowchart LR
 
     BTS -- ingest_history.py --> MASTER --> VIEWS --> SERVE
     API -- kafka_producer.py --> KAFKA
-    MASTER -- "replay.py (demo, load tests)" --> KAFKA
+    HOLD -- "replay.py (x1440)" --> KAFKA
+    FAA -- faa_poller.py --> KAFKA
     KAFKA --> RAW --> SERVE
     KAFKA --> WIN
     VIEWS -- "usual rates per airport" --> WIN
@@ -41,7 +45,7 @@ flowchart LR
 | Layer | What it does | Code |
 |---|---|---|
 | Batch | Keeps the full history and recomputes the batch views; new months are added monthly | `batch/`, `us_bearu_monthly/`, `flow/` |
-| Speed | Live flights from the API into BigQuery; windowed statistics on the stream; the delay probability of each flight in the stream | `aviation_stack/`, `streaming/`, `ml/score_stream.py` |
+| Speed | Replayed BTS flights through Kafka into windowed statistics; the delay probability of each replayed flight; the API into BigQuery (`spark_consumer.py`) is the cloud variant, never run | `streaming/`, `aviation_stack/`, `ml/score_stream.py` |
 | Serving | Views defined once in SQL, for BigQuery and Spark | `us_bearu_monthly/app/sql/`, `serving/` |
 | Analysis | Charts over the whole history, abnormal cancellation days, arrival delay prediction; model versions kept in a registry | `analytics/`, `ml/` |
 | Presentation | Streamlit dashboard with the tabs Overview, Live flights, Replayed flights, History, Unusual days, Delay prediction; Kibana dashboard over the stream's results | `dashboard/`, `elasticsearch/kibana/` |
@@ -56,41 +60,53 @@ How the layers fit together, and the rules of the serving layer: [docs/lambda_pi
 |---|---|
 | [BTS On-Time Performance](https://www.transtats.bts.gov/) | One row per scheduled flight: date, airline, flight number, airports, scheduled and actual times, delays, cancellations, causes |
 | [Harvard Dataverse, doi:10.7910/DVN/HG7NV7](https://doi.org/10.7910/DVN/HG7NV7) | The same table for 1990-1999, which BTS no longer serves |
-| [AviationStack](https://aviationstack.com/) | Live flight states as JSON |
+| [AviationStack](https://aviationstack.com/) | Live flight states as JSON (free plan: 100 requests a month). Wired (`aero_api_poll`), not run: the project has no key |
+| [FAA NAS Status](https://nasstatus.faa.gov/) | Ground delay programs, ground stops and closures in force now, as XML (no key). Polled into `aviation.faa`; no job reads it yet |
 
 ## Run on a Kubernetes cluster
 
-Needs Docker (about 8 GB of memory), `kubectl`, [kind](https://kind.sigs.k8s.io/) and Python 3.10.
+Needs Docker (about 12 GB of memory), `kubectl`, [kind](https://kind.sigs.k8s.io/) and Python 3.10.
 The commands work in Linux, macOS and Git Bash on Windows.
 
 ```mermaid
 flowchart LR
-    subgraph cluster["kind cluster: 1 control plane, 2 workers"]
-        K[["Kafka<br/>3 brokers, 3 copies"]]
+    subgraph cluster["kind cluster: 1 control plane, 3 workers (one zone each)"]
+        K[["Kafka<br/>3 brokers, one per zone, 3 copies"]]
         S["Spark on Kubernetes<br/>replay, window_stats, score_stream, verify"]
         H[("HDFS<br/>1 NameNode, 3 DataNodes")]
         C[("Cassandra<br/>serving store")]
         E[("Elasticsearch<br/>+ Kibana")]
+        A["Airflow<br/>replay, API poll, batch cycle, BTS monthly"]
+        F["faa-poller<br/>every 300 s"]
     end
+    A -- starts job pods --> S
     D["Streamlit dashboard"]
     S -- reads history, keeps checkpoint --> H
     S -- replay --> K --> S
+    F -- aviation.faa --> K
     S -- upserts windows --> C
     S -- upserts windows, predictions --> E
     C -- one partition per question --> D
     S -- Parquet --> D
 ```
 
-HDFS, Cassandra and Elasticsearch do not fit together with Kafka and Spark in 8 GB, so one runs at a time:
-`bash k8s/mode.sh hdfs`, `bash k8s/mode.sh serving` or `bash k8s/mode.sh elk`.
+In a Docker VM of 8 GB (the Windows machine of `docs/cluster/`) HDFS, Cassandra and Elasticsearch did not
+fit together with Kafka and Spark, so one runs at a time: `bash k8s/mode.sh hdfs`, `bash k8s/mode.sh serving`
+or `bash k8s/mode.sh elk`.
 
 ```bash
-# 1. The master dataset (about 8 GB of downloads, 1.7 GB as Parquet)
+# 1. The master dataset up to June 2026 and the held-out months July-September 2026 that the replay
+#    sends (about 8 GB of downloads, 1.69 GiB as Parquet); --end defaults to 2024-12
 uv sync
-uv run python -m batch.ingest_history --output out/history
+uv run python -m batch.ingest_history --output out/history --end 2026-06
+uv run python -m batch.ingest_history --output out/holdout --start 2026-07 --end 2026-09
 
-# 2. A cluster with one control plane and two workers
-bash k8s/cluster.sh up out/history out/cluster
+# 2. A cluster with one control plane and three workers; creates the Kafka topics of k8s/topics.sh
+#    (the brokers create none on their own). The third argument is the holdout folder (/data/holdout).
+bash k8s/cluster.sh up out/history out/cluster out/holdout
+bash k8s/topics.sh describe                              # partitions, replicas, in-sync copies
+bash k8s/cluster.sh doctor     # after a reboot of this machine: inotify limits, crashing system pods
+bash k8s/cluster.sh clock      # doctor says when: the host clock was ahead and went back (TLS "not yet valid")
 
 # 3. Batch measurements, then the batch layer
 bash k8s/benchmark.sh
@@ -100,6 +116,48 @@ uv run python -m benchmarks.report --results out/cluster/bench/results.jsonl --o
 #    (the Replayed flights tab of a dashboard with AERO_STREAM on the shared folder shows each step as it runs)
 KILL_EXECUTOR=1 bash k8s/stream-demo.sh
 KILL_BROKER=1 KILL_EXECUTOR=1 bash k8s/stream-demo.sh    # also kill a Kafka broker during the replay
+
+# 4b. The speed layer as a long-running app, fed by a paced replay of held-out days (x1440: one day
+#     per minute); the same as the aero_replay DAG. The stream-demo.sh runs above use master days
+#     and are pipeline tests, not speed days
+bash k8s/demo.sh start        # stop: delete it; reset: stop, recreate the topic, clear output, checkpoints and boundary, start
+kubectl --context kind-aero -n aero exec deploy/spark-client -- python3 -m streaming.replay --master /data/holdout \
+    --bootstrap kafka:9092 --start 2026-07-01 --end 2026-07-03 --speed 1440 --progress /shared/stream/replay.json
+kubectl --context kind-aero -n aero exec deploy/spark-client -- python3 -m streaming.lag \
+    --checkpoint /shared/stream/checkpoint --bootstrap kafka:9092    # messages not yet read, per partition
+
+# 4c. Kafka experiments; each writes JSON lines to docs/results/kafka/ (stop the demo apps first)
+bash benchmarks/kafka/throughput.sh 200000 3      # E1: partitions x acks x compression, real replay messages
+uv run python -m benchmarks.kafka.summary docs/results/kafka/e1_throughput.jsonl
+bash benchmarks/kafka/worker_loss.sh              # E2: a worker killed during a x1440 replay; E2b: min ISR 3
+bash benchmarks/kafka/quorum_loss.sh              # E3: two workers frozen, the controller quorum lost
+bash benchmarks/kafka/rolling_restart.sh          # E10: the brokers restarted one by one while acks=all writes go on
+
+# 4d. Airflow 3.2 (LocalExecutor, PostgreSQL); every job runs as a pod of the Spark image in namespace aero.
+#     DAGs come from airflow/dags/ of this checkout, but the jobs run the code baked into the image:
+#     after switching branch, `bash k8s/cluster.sh image`. UI: http://127.0.0.1:8080, user admin
+bash k8s/airflow.sh up        # password: bash k8s/airflow.sh password; status; down
+kubectl --context kind-aero -n airflow exec statefulset/airflow-scheduler -c scheduler -- airflow dags trigger \
+    aero_replay --conf '{"end": "2026-07-02"}'   # a retry resumes after the last closed day, skipping what the topic holds
+#     aero_replay sends the holdout (/data/holdout) from 2026-07-01 at x1440 unless the conf says otherwise
+#     aero_api_poll (every 8 h) needs AVIATIONSTACK_API_KEY in aviation_stack/.env before `up`;
+#     aero_batch_cycle (every 30 min) moves the batch/speed boundary, never to a day up to the master's last
+#     (Param master_end, 2026-06-30); both start paused
+#     aero_bts_monthly (the 28th, paused) downloads new BTS months into /shared/bts, from Param start to two
+#     months back; months already there are skipped, months BTS has not published yet are logged
+
+# 4e. FAA NAS Status (current ground delay programs, closures, ...; no key) into Kafka aviation.faa,
+#     polled every 300 s: each item once, when it first appears, and a snapshot of the items in force
+#     whenever the FAA's Update_Time changes (every few minutes, even with nothing new)
+kubectl --context kind-aero apply -f k8s/faa-poller.yaml     # stop: kubectl ... delete -f k8s/faa-poller.yaml
+
+# 4f. The web UIs: Airflow, Kafka UI, the running Spark app, Spark history, HDFS NameNode, dashboard.
+#     Lists which answer, their address on this machine (read from the cluster's port mapping) and how
+#     to start the others. `open` starts Kafka UI (k8s/kafka-ui.yaml, 0 replicas until then) or a
+#     port-forward to the running Spark driver, then opens the browser; `close` stops them again.
+#     Kafka UI is read-only. Spark keeps its Kafka offsets in the checkpoint, not in a consumer group,
+#     so the stream's lag is not shown there: use streaming.lag (4b).
+bash k8s/ui.sh                # open kafka spark; close kafka spark
 
 # 5a. HDFS mode: the history and the checkpoint in HDFS, and a DataNode lost on purpose
 bash k8s/hdfs.sh up
@@ -117,10 +175,9 @@ CASSANDRA=1 KILL_BROKER=1 KILL_EXECUTOR=1 bash k8s/stream-demo.sh
 #      copy out/delay_model without its features/ folder to out/cluster/delay_model)
 bash k8s/mode.sh elk          # stops HDFS and Cassandra, starts Elasticsearch and Kibana, runs setup.sh
 ELASTIC=1 SCORE=1 bash k8s/stream-demo.sh
-kubectl --context kind-aero -n aero port-forward svc/kibana 5601   # http://localhost:5601
+# Kibana: http://localhost:5601 (a node port, like the other web UIs)
 
-# Spark web UI of every application: http://localhost:18080
-kubectl --context kind-aero -n aero port-forward svc/history-server 18080
+# Spark web UI of every application: http://localhost:18080 (a node port; no port-forward needed)
 
 bash k8s/cluster.sh down
 ```

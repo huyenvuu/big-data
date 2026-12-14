@@ -5,7 +5,7 @@ USER root
 
 RUN pip3 install --no-cache-dir \
     "numpy<2.0" pandas==2.2.3 pyarrow==14.0.1 kafka-python==2.2.15 python-dotenv==1.1.1 \
-    requests==2.32.5 google-cloud-bigquery==3.40.0 lightgbm==4.5.0
+    requests==2.32.5 google-cloud-bigquery==3.40.0 lightgbm==4.5.0 defusedxml==0.7.1
 # LightGBM, for the delay model that knows the day so far (ml/same_day.py)
 RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
 

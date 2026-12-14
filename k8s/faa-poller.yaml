@@ -1,0 +1,28 @@
+# FAA NAS Status -> Kafka aviation.faa, every 300 s (aviation_stack/faa_poller.py). Needs Internet.
+#   kubectl --context kind-aero apply -f k8s/faa-poller.yaml     start
+#   kubectl --context kind-aero delete -f k8s/faa-poller.yaml    stop
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: faa-poller, namespace: aero}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}  # never two pollers at once
+  selector: {matchLabels: {app: faa-poller}}
+  template:
+    metadata: {labels: {app: faa-poller}}
+    spec:
+      automountServiceAccountToken: false  # it never calls the Kubernetes API
+      affinity:  # off the machine the Kafka experiments stop, like the other producers
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions: [{key: topology.kubernetes.io/zone, operator: NotIn, values: [zone-c]}]
+      containers:
+        - name: poller
+          image: aero-spark:latest
+          imagePullPolicy: Never
+          command: [python3, -m, aviation_stack.faa_poller, --interval, "300", --bootstrap,
+                    "kafka-0.kafka.aero.svc.cluster.local:9092,kafka-1.kafka.aero.svc.cluster.local:9092,kafka-2.kafka.aero.svc.cluster.local:9092"]
+          resources:
+            requests: {cpu: 20m, memory: 96Mi}
+            limits: {memory: 256Mi}

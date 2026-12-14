@@ -5,13 +5,15 @@
 #   bash k8s/hdfs.sh status   DataNodes, and the health of the dataset's blocks
 #   bash k8s/hdfs.sh down     remove HDFS (the blocks stay on the nodes until the cluster is deleted)
 #
-# Web UI of the NameNode: kubectl --context kind-aero -n aero port-forward namenode-0 9870:9870
+# Web UI of the NameNode: http://localhost:9870 (AERO_PORT_9870 if cluster.sh up moved it)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export MSYS_NO_PATHCONV=1
 KIND="${KIND:-kind}"
 KUBECTL=(kubectl --context kind-aero -n aero)
 IMAGE=apache/hadoop:3.3.6
+# shellcheck source=k8s/images.sh
+source k8s/images.sh
 
 status() {
   "${KUBECTL[@]}" get pods -l 'app in (namenode,datanode,hdfs-client)' -o wide
@@ -21,8 +23,18 @@ status() {
 }
 
 up() {
-  docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE"
-  "$KIND" load docker-image "$IMAGE" --name aero
+  # Only the workers run pods. The tag is a pinned release, so a worker that has it has this image:
+  # a rerun copies nothing (load_image: k8s/images.sh)
+  local node missing=()
+  for node in $("$KIND" get nodes --name aero | grep worker); do
+    [ -n "$(node_image "$node" "$IMAGE")" ] || missing+=("$node")
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull "$IMAGE"
+    load_image "$IMAGE" "${missing[@]}"
+  else
+    echo "$IMAGE is on every worker already"
+  fi
   "${KUBECTL[@]}" apply -f k8s/hdfs.yaml
   "${KUBECTL[@]}" rollout status statefulset namenode --timeout=300s
   "${KUBECTL[@]}" rollout status statefulset datanode --timeout=300s

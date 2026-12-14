@@ -98,3 +98,12 @@ def test_only_a_table_partitioned_by_month_is_loaded():
     monthly = bigquery.TimePartitioning(type_=bigquery.TimePartitioningType.MONTH, field="FlightDate")
     client.get_table.return_value = mock.Mock(time_partitioning=monthly)
     assert load_to_bigquery.check_table(client, "p.d.flights_raw") is client.get_table.return_value
+
+
+def test_latest_is_the_newest_month_bts_may_have_published():
+    # BTS publishes month M late in month M+2 (2026-09 on 2026-11-19, 2026-08 on 2026-10-26)
+    import datetime as dt
+
+    assert ingest_history.parse_month("latest", today=dt.date(2026, 12, 28)) == (2026, 10)
+    assert ingest_history.parse_month("latest", today=dt.date(2026, 2, 1)) == (2025, 12)
+    assert ingest_history.parse_month("2026-07") == (2026, 7)

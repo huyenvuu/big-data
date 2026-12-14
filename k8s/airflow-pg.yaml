@@ -1,0 +1,33 @@
+# PostgreSQL for Airflow's metadata. The Secret airflow-pg is made by airflow.sh (random password).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: airflow-pg, namespace: airflow}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 2Gi}}   # kind's local-path class: a folder on the node
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: airflow-pg, namespace: airflow}
+spec:
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: airflow-pg}}
+  template:
+    metadata: {labels: {app: airflow-pg}}
+    spec:
+      nodeSelector: {aero/singletons: "true"}
+      containers:
+        - name: pg
+          image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+          envFrom: [{secretRef: {name: airflow-pg}}]
+          env: [{name: PGDATA, value: /var/lib/postgresql/data/pgdata}]
+          ports: [{containerPort: 5432}]
+          readinessProbe: {exec: {command: [pg_isready, -U, airflow]}, periodSeconds: 5}
+          resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 512Mi}}
+          volumeMounts: [{name: data, mountPath: /var/lib/postgresql/data}]
+      volumes: [{name: data, persistentVolumeClaim: {claimName: airflow-pg}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: airflow-pg, namespace: airflow}
+spec: {selector: {app: airflow-pg}, ports: [{port: 5432}]}

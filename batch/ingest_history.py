@@ -276,7 +276,13 @@ def ingest(output, start=FIRST_MONTH, end=(2024, 12), workers=6):
     return sorted(added), sorted(unavailable)
 
 
-def parse_month(text):
+def parse_month(text, today=None):
+    """YYYY-MM, or "latest": two months before today (UTC), the newest month BTS may have published
+    (it publishes month M late in month M+2)."""
+    if text == "latest":
+        today = today or dt.datetime.now(dt.timezone.utc).date()
+        months = today.year * 12 + today.month - 1 - 2
+        return months // 12, months % 12 + 1
     year, month = text.split("-")
     return int(year), int(month)
 
@@ -286,7 +292,7 @@ def main():
     parser = argparse.ArgumentParser(description="Build the BTS master dataset")
     parser.add_argument("--output", required=True, help="Folder of the master dataset")
     parser.add_argument("--start", type=parse_month, default=FIRST_MONTH, help="YYYY-MM")
-    parser.add_argument("--end", type=parse_month, default=(2024, 12), help="YYYY-MM")
+    parser.add_argument("--end", type=parse_month, default=(2024, 12), help="YYYY-MM or latest")
     parser.add_argument("--workers", type=int, default=6)
     args = parser.parse_args()
 
