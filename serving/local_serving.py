@@ -8,12 +8,10 @@ Usage:
 
 import argparse
 import logging
-import os
-import shutil
 import time
 
 from pyspark.sql import SparkSession
-
+from batch import fs
 from us_bearu_monthly.app import serving_layer
 
 logger = logging.getLogger(__name__)
@@ -22,29 +20,28 @@ logger = logging.getLogger(__name__)
 def build(spark, name, output):
     """Compute one view, save it, and register the saved copy for the views that read it."""
     tables = {n: n for n in ["flights", "speed_events"] + serving_layer.BATCH_VIEWS + serving_layer.SPEED_VIEWS}
-    final = os.path.join(output, name)
+    final = fs.join(output, name)
     staging = final + ".tmp"
     spark.sql(serving_layer.render(name, tables)).coalesce(1).write.mode("overwrite").parquet(staging)
     # Swap folders so a reader never sees a half-written view
-    shutil.rmtree(final, ignore_errors=True)
-    os.replace(staging, final)
+    fs.replace_dir(spark, staging, final)
     spark.read.parquet(final).createOrReplaceTempView(name)
     logger.info("%s: %d rows", name, spark.table(name).count())
 
 
 def build_batch(spark, master, output):
-    spark.read.parquet(os.path.join(master, "flights")).createOrReplaceTempView("flights")
+    spark.read.parquet(fs.join(master, "flights")).createOrReplaceTempView("flights")
     for name in serving_layer.BATCH_VIEWS:
         build(spark, name, output)
 
 
 def load_batch(spark, output):
     for name in serving_layer.BATCH_VIEWS:
-        spark.read.parquet(os.path.join(output, name)).createOrReplaceTempView(name)
+        spark.read.parquet(fs.join(output, name)).createOrReplaceTempView(name)
 
 
 def build_speed(spark, speed, output):
-    if not os.path.isdir(speed):
+    if not fs.exists(spark, speed):
         logger.warning("No speed layer data in %s yet", speed)
         return False
     spark.read.parquet(speed).createOrReplaceTempView("speed_events")
@@ -71,7 +68,7 @@ def main():
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("ERROR")
-    os.makedirs(args.output, exist_ok=True)
+    fs.makedirs(spark, args.output)
 
     if args.speed_only:
         load_batch(spark, args.output)

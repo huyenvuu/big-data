@@ -5,6 +5,7 @@
 !batch/*.py
 !benchmarks/*.py
 !benchmarks/kafka/*.py
+!mapreduce/*.py
 !ml/*.py
 !serving/*.py
 !streaming/*.py
