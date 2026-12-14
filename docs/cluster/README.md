@@ -365,8 +365,8 @@ The Stream tab then shows the latest windows of the chosen airport, read from on
 ![Stream tab with the serving store](screenshots/dashboard_stream_cassandra.png)
 
 **Limits.** Cassandra has one node and replication factor 1. This shows the data model, partition
-keys and idempotent writes. It does not show replication, consistency levels, quorums or the CAP
-trade-off, which need several nodes; we have not tested them.
+keys and idempotent writes. Replication, consistency levels and the CAP trade-off need several nodes;
+they are measured separately on three nodes, outside this cluster, in [docs/cap](../cap/README.md).
 
 ## Elasticsearch and Kibana
 
@@ -426,6 +426,6 @@ are slower than they would be with more memory.
 
 * Separate machines: no network between nodes, no machine failures, no real data locality.
 * A highly available NameNode or Kafka controller quorum beyond a pod failure.
-* Cassandra replication and consistency.
+* Cassandra replication and consistency on this cluster (measured apart, see [docs/cap](../cap/README.md)).
 * Elasticsearch and Kibana on the cluster: they were checked with Docker Compose on one machine only.
 * A cloud deployment. The Google Cloud scripts in the repository have not been run on a real project.

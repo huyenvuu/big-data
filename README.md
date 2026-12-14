@@ -49,7 +49,7 @@ flowchart LR
 | Serving | Views defined once in SQL, for BigQuery and Spark | `us_bearu_monthly/app/sql/`, `serving/` |
 | Analysis | Charts over the whole history, abnormal cancellation days, arrival delay prediction; model versions kept in a registry | `analytics/`, `ml/` |
 | Presentation | Streamlit dashboard with the tabs Overview, Live flights, Replayed flights, History, Unusual days, Delay prediction; Kibana dashboard over the stream's results | `dashboard/`, `elasticsearch/kibana/` |
-| Storage | HDFS for the history and the stream checkpoint; Cassandra and Elasticsearch for the stream's results | `k8s/hdfs*.yaml`, `streaming/cassandra_schema.cql`, `elasticsearch/`, `k8s/elk.yaml` |
+| Storage | HDFS for the history and the stream checkpoint; Cassandra and Elasticsearch for the stream's results; the CAP trade-off measured on three Cassandra nodes | `k8s/hdfs*.yaml`, `streaming/cassandra_schema.cql`, `elasticsearch/`, `k8s/elk.yaml`, `cap/` ([docs/cap](docs/cap/README.md)) |
 | Infrastructure | Local Kubernetes cluster, Google Cloud scripts, CI | `k8s/`, `setup/`, `.github/` |
 
 How the layers fit together, and the rules of the serving layer: [docs/lambda_pipeline.md](docs/lambda_pipeline.md).

@@ -1,0 +1,40 @@
+# Three Cassandra nodes for the CAP experiment (cap/cap_test.sh). Fixed addresses, because a node
+# that is cut off and connected again must come back with the address the others know it by.
+# Small heaps: the three nodes need about 2 GB together. Stop the kind cluster first.
+x-node: &node
+  image: cassandra:4.1
+  environment: &env
+    CASSANDRA_CLUSTER_NAME: aero-cap
+    CASSANDRA_SEEDS: 172.30.0.11
+    MAX_HEAP_SIZE: 256M
+    HEAP_NEWSIZE: 64M
+  mem_limit: 768m
+  healthcheck:
+    test: ["CMD", "cqlsh", "-e", "SELECT now() FROM system.local"]
+    interval: 10s
+    timeout: 10s
+    retries: 30
+    start_period: 60s
+
+services:
+  node1:
+    <<: *node
+    container_name: cap-node1
+    networks: {cap: {ipv4_address: 172.30.0.11}}
+  # One node joins at a time; Cassandra refuses two nodes joining together
+  node2:
+    <<: *node
+    container_name: cap-node2
+    networks: {cap: {ipv4_address: 172.30.0.12}}
+    depends_on: {node1: {condition: service_healthy}}
+  node3:
+    <<: *node
+    container_name: cap-node3
+    networks: {cap: {ipv4_address: 172.30.0.13}}
+    depends_on: {node2: {condition: service_healthy}}
+
+networks:
+  cap:
+    name: aero-cap
+    ipam:
+      config: [{subnet: 172.30.0.0/24}]
