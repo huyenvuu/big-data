@@ -111,10 +111,13 @@ REPLAY_START = "2026-07-01"
 BATCH_STEPS = {
     "compute_boundary": python_command("streaming.boundary", [
         "compute", "--bootstrap", BOOTSTRAP, "--published", PUBLISHED, *FLOOR, "--xcom", "/airflow/xcom/return.json"]),
-    "absorb": ["echo", "[stand-in TV2] absorb --raw", f"{HDFS}/raw/aviation.replay", "--master",
-               f"{HDFS}/history", "--boundary", BOUNDARY_XCOM],
-    "batch_views": ["echo", "[stand-in TV2] serving/local_serving.py --master", f"{HDFS}/history",
-                    "--speed /shared/stream --output", f"{HDFS}/views"],
+    "absorb": spark_command("batch/absorb.py", [
+        "--raw", f"{HDFS}/raw/aviation/aviation.replay", "--history", f"{HDFS}/history",
+        # Nháy kép: shlex.quote bọc chuỗi trong nháy đơn, nên BOUNDARY_XCOM (nháy đơn) sẽ hỏng Jinja
+        "--boundary", '{{ ti.xcom_pull(task_ids="compute_boundary")["boundary"] }}',
+        "--master-end", "{{ params.master_end }}"], executors=1),
+    "batch_views": spark_command("serving/local_serving.py", [
+        "--master", f"{HDFS}/history", "--speed", "/shared/no-speed-data", "--output", f"{HDFS}/views"]),
     # under a file lock, only over what compute_boundary read: fails if a reset (epoch) or another cycle
     # (boundary) changed the file since; publishing the same D again is a no-op, so a retry is safe
     "publish": python_command("streaming.boundary", [

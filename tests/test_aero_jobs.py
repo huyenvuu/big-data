@@ -49,7 +49,7 @@ def test_producers_avoid_the_zone_stopped_in_the_experiments():
 
 def test_batch_cycle_commands_follow_the_contract():
     # absorb and publish get the boundary from the first task, through XCom
-    assert "--boundary" in aero_jobs.BATCH_STEPS["absorb"]
+    assert "--boundary" in " ".join(aero_jobs.BATCH_STEPS["absorb"])
     assert aero_jobs.BOUNDARY_XCOM in " ".join(aero_jobs.BATCH_STEPS["publish"])
 
 
