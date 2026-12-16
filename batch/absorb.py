@@ -137,6 +137,9 @@ def write_month(spark, rows, history, name):
     parts = [n for n in fs.list_names(spark, staging) if n.startswith("part-") and n.endswith(".parquet")]
     if len(parts) != 1:
         raise IOError(f"Expected one Parquet file in {staging}, found {parts}")
+    # A rename does not make the folder it moves into (os.replace raises, HDFS returns false): a new
+    # history, with no BTS month yet, has no flights/ folder
+    fs.makedirs(spark, fs.join(history, "flights"))
     # replace_dir works for a file too: delete the old month, then rename the new file into place
     fs.replace_dir(spark, fs.join(staging, parts[0]), fs.join(history, "flights", f"{name}.parquet"))
     fs.delete(spark, staging)
