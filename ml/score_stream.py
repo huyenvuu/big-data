@@ -54,6 +54,8 @@ logger = logging.getLogger(__name__)
 
 INDEX = "aero-delay-predictions"
 HOURS = ("dep_hour", "arr_hour")  # integer keys; every other key is text
+# The arrival delay of a flight still in the air: later than any moment a prediction asks about
+NOT_LANDED = 1e9
 # Large enough that a broadcast would not pay off
 NOT_BROADCAST = {"flight_rate"}
 
@@ -73,6 +75,7 @@ def flights(events: DataFrame, airports) -> DataFrame:
             F.col("departure.scheduled").alias("scheduled"),
             F.col("arrival.scheduled").alias("arrival_scheduled"),
             F.col("arrival.delay").alias("arrival_delay"),
+            F.col("flight_status").alias("status"),
             F.col("aircraft.registration").alias("tail"),
             F.col("departure.delay").alias("departure_delay"),
             (F.col("flight_status") == "cancelled").cast("double").alias("cancelled"),
@@ -221,8 +224,29 @@ class SameDay:
                 "id", (minutes(departure) - F.col("origin_offset")).cast("long").alias("t"),
                 (minutes(arrival) - F.col("dest_offset")).cast("long").alias("arrival_t"), "airline", "tail", "origin", "dest",
                 F.when(F.col("cancelled") == 0, F.col("departure_delay")).cast("double").alias("dep_delay"),
-                F.col("arrival_delay").cast("double").alias("arr_delay"), "cancelled")
+                F.col("arrival_delay").cast("double").alias("arr_delay"), "cancelled",
+                (F.col("status") == "active").alias("in_the_air"))
         )
+
+    def remember_arrivals(self, arrived: DataFrame, output, batch_id):
+        """The landed and diverted messages: they come after the departure the flight was scored on."""
+        found = arrived.select("id", F.col("arrival_delay").cast("double").alias("arrived_delay"))
+        found.coalesce(1).write.mode("overwrite").parquet(
+            os.path.join(output, "recent_arrivals", f"batch_id={batch_id:08d}"))
+
+    def with_arrivals(self, known: DataFrame, output) -> DataFrame:
+        """events() rows with what has been heard since: the arrival delay, or that the flight is still up."""
+        folder = os.path.join(output, "recent_arrivals")
+        if os.path.exists(folder):
+            heard = known.sparkSession.read.parquet(folder).dropDuplicates(["id"])
+            known = known.join(heard.select("id", "arrived_delay", F.lit(True).alias("heard")), "id", "left")
+        else:
+            known = known.withColumn("arrived_delay", F.lit(None).cast("double")).withColumn("heard", F.lit(None).cast("boolean"))
+        return known.withColumn(
+            "arr_delay",
+            F.when(F.col("heard"), F.col("arrived_delay"))
+            .when(F.col("in_the_air"), F.lit(NOT_LANDED))
+            .otherwise(F.col("arr_delay")))
 
     def add(self, rows: DataFrame, scored: DataFrame, lookups: Lookups, output, batch_id) -> DataFrame:
         """scored (with id) with this model's probability in front and the schedule model's kept beside it."""
@@ -232,7 +256,8 @@ class SameDay:
         asking = spark.read.parquet(os.path.join(remembered, f"batch_id={batch_id:08d}")).dropDuplicates(["id"])
         first = asking.agg(F.min("t")).first()[0]
         known = spark.read.parquet(remembered).filter(F.col("t") >= first - same_day.REACH).dropDuplicates(["id"])
-        today = same_day.features(known.select(*same_day.FLIGHT_COLUMNS), asking)
+        known = self.with_arrivals(known, output)
+        today = same_day.features(known.select(*same_day.FLIGHT_COLUMNS), asking.select(*same_day.FLIGHT_COLUMNS))
         inputs = (
             schedule_inputs(rows.dropDuplicates(["id"]), lookups).join(today, "id", "left")
             .select("id", *same_day.INPUTS).toPandas()
@@ -267,6 +292,9 @@ def batch_writer(output, model, lookups, about, elasticsearch=None, today=None):
     """foreachBatch sink: one folder per micro-batch, overwritten if the batch is repeated."""
 
     def write(rows, batch_id):
+        if "arrival_only" in rows.columns:  # see with_final_events()
+            today.remember_arrivals(rows.filter("arrival_only"), output, batch_id)
+            rows = rows.filter(~F.col("arrival_only")).drop("arrival_only")
         rows.persist()
         if not rows.isEmpty():
             if today:
@@ -293,6 +321,15 @@ def start_query(flights_df, output, checkpoint, model, lookups, about, trigger=N
     if trigger:
         writer = writer.trigger(**trigger)
     return writer.start()
+
+
+def with_final_events(scheduled: DataFrame, messages: DataFrame) -> DataFrame:
+    """The flights to score, and beside them the landed and diverted messages for the same-day model.
+
+    One query reads both, so a micro-batch knows of every landing sent before its departures.
+    """
+    final = messages.filter(F.col("status").isin("landed", "diverted"))
+    return scheduled.withColumn("arrival_only", F.lit(False)).unionByName(final.withColumn("arrival_only", F.lit(True)))
 
 
 def arrivals(flights_df: DataFrame) -> DataFrame:
@@ -388,6 +425,8 @@ def main():
     scheduled = window_stats.deduplicated(messages, args.watermark)
     trigger = {"availableNow": True} if args.available_now else {"processingTime": args.trigger}
     checkpoint = args.checkpoint or os.path.join(args.output, "checkpoint")
+    if today:
+        scheduled = with_final_events(scheduled, messages)
     queries = [
         start_query(scheduled, args.output, checkpoint, model, lookups, about, trigger, args.elasticsearch, today),
         start_outcome_query(arrivals(messages), args.output, checkpoint, trigger, args.elasticsearch),
