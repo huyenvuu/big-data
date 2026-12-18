@@ -69,6 +69,7 @@ def messages(archive):
 
 def minutes(text):
     """'45 minutes', '1 hour and 44 minutes', '2 hours' -> minutes; empty when the text has neither."""
+    text = F.col(text) if isinstance(text, str) else text
     hours = F.regexp_extract(text, r"(\d+)\s*hour", 1)
     mins = F.regexp_extract(text, r"(\d+)\s*min", 1)
     found = (hours != "") | (mins != "")
