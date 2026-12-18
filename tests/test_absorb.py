@@ -105,3 +105,22 @@ def test_without_a_master_end_every_closed_day_is_absorbed(spark, tmp_path):
     raw = archive(spark, tmp_path / "raw", [bts(dt.date(2024, 7, 19), 10)], closes=[(dt.date(2024, 7, 19), 0)])
     assert absorb.absorb(spark, raw, str(tmp_path / "history"), master_end=None) == {"2024_07": 1}
     assert absorb.date_or_none("") is None and absorb.date_or_none("None") is None
+
+
+def test_a_month_absorbed_whole_is_not_written_again(spark, tmp_path):
+    history = tmp_path / "history"
+    rows = [bts(dt.date(2026, 7, 31), 10), bts(dt.date(2026, 8, 1), 11)]
+    closes = [(dt.date(2026, 7, 31), 0), (dt.date(2026, 8, 1), 0)]
+    raw = archive(spark, tmp_path / "raw", rows, closes)
+    end = dt.date(2026, 6, 30)
+
+    assert absorb.absorb(spark, raw, str(history), master_end=end) == {"2026_07": 1, "2026_08": 1}
+    july = json.loads((history / "manifest" / "2026_07.json").read_text())
+    assert july["complete"] is True and july["through"] == "2026-07-31"
+
+    # The next cycle writes only August, which is not whole yet
+    assert absorb.absorb(spark, raw, str(history), master_end=end) == {"2026_08": 1}
+    assert json.loads((history / "manifest" / "2026_07.json").read_text()) == july
+    assert spark.read.parquet(str(history / "flights")).count() == 2
+    # --rebuild writes it again
+    assert absorb.absorb(spark, raw, str(history), master_end=end, rebuild=True) == {"2026_07": 1, "2026_08": 1}

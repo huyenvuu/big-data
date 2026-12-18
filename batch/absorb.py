@@ -17,6 +17,10 @@ gửi lại sau `k8s/demo.sh reset` (topic bị tạo lại nên offset bắt đ
 và không vượt quá ranh giới D.
 Ranh giới D: là ngày cuối cùng đã đóng trên tất cả partition trong archive
 (Replay gửi day_closed trên mỗi partition sau khi toàn bộ message của ngày đó đã được ghi vào).
+
+Mỗi tháng được dựng lại nguyên tháng từ archive, cho đến khi manifest ghi complete: true (D đã qua
+ngày cuối tháng). Sau đó tháng được giữ nguyên, nên mỗi chu kỳ chỉ ghi các tháng còn dở.
+--rebuild dựng lại cả các tháng đã đủ, ví dụ sau khi replay một bộ dữ liệu khác vào topic mới.
 """
 
 import argparse
@@ -145,7 +149,8 @@ def write_month(spark, rows, history, name):
     fs.delete(spark, staging)
 
 
-def absorb(spark, raw, history, boundary=None, master_end=dt.date.fromisoformat(MASTER_END), dry_run=False):
+def absorb(spark, raw, history, boundary=None, master_end=dt.date.fromisoformat(MASTER_END), dry_run=False,
+           rebuild=False):
     """Absorb the closed days into history. Returns {month name: rows written}."""
     if not fs.exists(spark, raw):
         logger.warning("Nothing archived in %s yet", raw)
@@ -177,6 +182,9 @@ def absorb(spark, raw, history, boundary=None, master_end=dt.date.fromisoformat(
         manifest = read_manifest(spark, history, name)
         if manifest and manifest.get("source") != STREAM_SOURCE:
             logger.warning("%s is in history from %s already: left alone", name, manifest.get("source"))
+            continue
+        if manifest and manifest.get("complete") and not rebuild:
+            logger.info("%s was absorbed whole (through %s): left alone", name, manifest.get("through"))
             continue
         month_rows = rows.filter((F.col("Year") == year) & (F.col("Month") == month)).orderBy(
             "FlightDate", "Reporting_Airline", "Flight_Number_Reporting_Airline", "Origin")
@@ -221,6 +229,8 @@ def main():
     parser.add_argument("--master-end", type=date_or_none, default=dt.date.fromisoformat(MASTER_END),
                         help='Last day of the BTS master dataset; earlier days are never absorbed ("" for none)')
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--rebuild", action="store_true",
+                        help="Write again the months absorbed whole (complete: true) too")
     args = parser.parse_args()
 
     spark = (
@@ -230,7 +240,7 @@ def main():
         .getOrCreate()
     )
     spark.sparkContext.setLogLevel("WARN")
-    written = absorb(spark, args.raw, args.history, args.boundary, args.master_end, args.dry_run)
+    written = absorb(spark, args.raw, args.history, args.boundary, args.master_end, args.dry_run, args.rebuild)
     print(json.dumps(written))
     spark.stop()
 
