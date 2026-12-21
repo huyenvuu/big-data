@@ -11,7 +11,7 @@ scored with tables that already know how it ended.
 
 With --same-day the LightGBM model of ml.same_day (<model>/same_day) decides delay_probability, and the
 schedule model's figure stays next to it as schedule_probability. It needs the departures of the last
-day, which the job keeps in <output>/recent, one folder per micro-batch. A flight's inputs are as of two
+three days, which the job keeps in <output>/recent, one folder per micro-batch. A flight's inputs are as of two
 hours before its departure, but it is scored when its message arrives, at departure.
 
 Each micro-batch writes <output>/predictions/batch_id=NNNNNNNN, overwritten if Spark repeats the
@@ -46,7 +46,7 @@ from pyspark.sql import functions as F
 
 from aviation_stack.flight_schema import load_us_airports, parse_events
 from ml import same_day
-from ml.delay_prediction import HISTORY_KEYS
+from ml.delay_prediction import FEATURES, HISTORY_KEYS
 from streaming import es_sink, window_stats
 from streaming.replay import TOPIC
 
@@ -260,10 +260,12 @@ class SameDay:
         today = same_day.features(known.select(*same_day.FLIGHT_COLUMNS), asking.select(*same_day.FLIGHT_COLUMNS))
         inputs = (
             schedule_inputs(rows.dropDuplicates(["id"]), lookups).join(today, "id", "left")
-            .select("id", *same_day.INPUTS).toPandas()
+            .select("id", *FEATURES, *same_day.SAME_DAY, *same_day.WHO.values()).toPandas()
         )
+        if "codes" in self.meta:  # a model trained before the airline and airports were inputs has none
+            inputs = same_day.encode(inputs, self.meta["codes"])
         # A micro-batch fits the driver, so LightGBM scores it there and the executors need nothing new
-        p = self.booster.predict(inputs[same_day.INPUTS].astype("float32"))
+        p = self.booster.predict(inputs[self.meta["inputs"]].astype("float32"))
         found = spark.createDataFrame(pd.DataFrame({"id": inputs["id"], "p": p}), "id long, p double")
         flagged = (F.col("p") >= F.lit(self.meta["threshold"])).cast("int")
         return (

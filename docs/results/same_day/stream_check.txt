@@ -1,6 +1,6 @@
 stream rows 40,637, batch rows 34,925, matched 34,925
 scored by: {'LightGBM with the day so far': 40637}
-all                                n=34,925  median diff 0.0115  90th pct 0.0727  same flag 94.5%  AUC stream 0.7890  batch 0.7789  schedule 0.5556
-19 July, no events before it       n=17,886  median diff 0.0141  90th pct 0.1249  same flag 92.2%  AUC stream 0.7560  batch 0.7487  schedule 0.4902
-20 July, a day of events before    n=17,039  median diff 0.0099  90th pct 0.0362  same flag 97.0%  AUC stream 0.8018  batch 0.8023  schedule 0.6158
-19 July from 12:00                 n=10,448  median diff 0.0091  90th pct 0.0471  same flag 99.1%  AUC stream 0.8502  batch 0.8494  schedule 0.5072
+all                                n=34,925  median diff 0.0129  90th pct 0.0649  same flag 94.7%  AUC stream 0.8042  batch 0.7957  schedule 0.5556
+19 July, no events before it       n=17,886  median diff 0.0175  90th pct 0.0987  same flag 92.8%  AUC stream 0.7740  batch 0.7678  schedule 0.4902
+20 July, a day of events before    n=17,039  median diff 0.0103  90th pct 0.0391  same flag 96.7%  AUC stream 0.8193  batch 0.8205  schedule 0.6158
+19 July from 12:00                 n=10,448  median diff 0.0101  90th pct 0.0488  same flag 98.4%  AUC stream 0.8702  batch 0.8693  schedule 0.5072

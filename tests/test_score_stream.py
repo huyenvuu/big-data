@@ -205,7 +205,9 @@ def with_same_day(model_folder, tmp_path_factory):
     work = tmp_path_factory.mktemp("work")
     chance = np.random.default_rng(1)
     for year in (2021, 2022, 2023, 2024):
-        frame = pd.DataFrame(chance.random((4000, len(same_day.INPUTS))), columns=same_day.INPUTS)
+        numbers = delay_prediction.FEATURES + same_day.SAME_DAY
+        frame = pd.DataFrame(chance.random((4000, len(numbers))), columns=numbers)
+        frame["Reporting_Airline"], frame["Origin"], frame["Dest"] = "DL", chance.choice(AIRPORTS, 4000), AIRPORTS[0]
         frame["label"] = (frame["origin_late_rate"] > 0.5).astype(float)
         (work / "features" / str(year)).mkdir(parents=True)
         frame.to_parquet(work / "features" / str(year) / "part-0.parquet", index=False)

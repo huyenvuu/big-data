@@ -295,7 +295,7 @@ registry decide whether to use it: trigger it with `retrain` on. It does not tra
 | | `ml.delay_prediction` | `ml.same_day` |
 |---|---|---|
 | When it predicts | Any time ahead, from the schedule | 2 hours before departure |
-| Knows | The schedule and delay rates of earlier years | Also the aircraft's previous flight, and the last 3 hours at the airports and the airline |
+| Knows | The schedule and delay rates of earlier years | Also the airline and airports, the aircraft's previous 2 flights, and the last 3 hours at the airports and the airline |
 | Algorithm | Logistic regression (Spark MLlib) | LightGBM |
 | Used by | The dashboard's form, and the stream | The stream with `--same-day` |
 

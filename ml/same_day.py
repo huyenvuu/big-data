@@ -1,9 +1,10 @@
 """A second delay model that also knows the day so far: LightGBM, two hours before departure.
 
-On top of the inputs of ml.delay_prediction it gets what had happened by then: how late the
-aircraft's previous flight was, and the departures of the last three hours from the origin, the
-destination, the airline and the airline at the origin. features() computes these for training
-here and for the stream in ml.score_stream, so both mean the same.
+On top of the inputs of ml.delay_prediction it gets what had happened by then: how the aircraft's
+previous two flights went and what is left of their delay after the time on the ground, and the
+departures of the last three hours from the origin, the destination, the airline and the airline at
+the origin. features() computes these for training here and for the stream in ml.score_stream, so
+both mean the same. The airline and the two airports themselves are inputs too, see encode().
 
 All clock times are moved to Atlanta's time first (the offset of each airport is read off the
 schedule, month by month), so "two hours before" is the same instant everywhere.
@@ -38,23 +39,30 @@ logger = logging.getLogger(__name__)
 
 HORIZON = 120  # the prediction is made this many minutes before the scheduled departure
 LOOKBACK = 180  # and looks at the departures of the three hours before that
-# An event older than this cannot reach a flight's inputs: the inbound flight is due within a day
-REACH = 1440 + HORIZON + LOOKBACK
+TURN = 35  # minutes an aircraft needs on the ground at least; a longer stop makes up for delay
+# An event older than this cannot reach a flight's inputs: each of the aircraft's previous two flights
+# is due within a day of the next one's departure, and takes 12 hours at most
+REACH = 2 * (1440 + 720)
 EPOCH = "2018-01-01"
 NAME = "LightGBM with the day so far"
 
 GROUPS = ["origin", "airline", "airline_origin", "dest"]
 INBOUND = ["turnaround", "inbound_dep_delay", "inbound_arr_delay", "inbound_overdue"]
-SAME_DAY = [f"{g}_{what}" for g in GROUPS for what in ("departures", "late_rate", "delay", "cancelled")] + INBOUND
-INPUTS = dp.FEATURES + SAME_DAY
+# inbound is the aircraft's previous flight, earlier the one before that
+CHAIN = ["expected_late", "inbound_expected_delay", "inbound_waiting", "inbound_state", "earlier_delay",
+         "earlier_turnaround", "aircraft_leg"]
+SAME_DAY = [f"{g}_{what}" for g in GROUPS for what in ("departures", "late_rate", "delay", "cancelled")]
+SAME_DAY += INBOUND + CHAIN
+WHO = {"airline_code": "Reporting_Airline", "origin_code": "Origin", "dest_code": "Dest"}  # input -> column with the name
+INPUTS = dp.FEATURES + SAME_DAY + list(WHO)
 # One scheduled flight on the common clock: t is its scheduled departure in minutes, arrival_t its arrival
 FLIGHT_COLUMNS = ["id", "t", "arrival_t", "airline", "tail", "origin", "dest", "dep_delay", "arr_delay", "cancelled"]
 KEYS = ["FlightDate", "Reporting_Airline", "Flight_Number_Reporting_Airline", "Origin"]
 
 TRAIN_ROWS = 4_000_000
 PARAMS = {"objective": "binary", "metric": "auc", "num_leaves": 127, "learning_rate": 0.05, "min_data_in_leaf": 1000,
-          "feature_fraction": 0.8, "bagging_fraction": 0.8, "bagging_freq": 1, "lambda_l2": 5.0, "seed": dp.SEED,
-          "verbosity": -1}
+          "feature_fraction": 0.8, "bagging_fraction": 0.8, "bagging_freq": 1, "lambda_l2": 5.0, "cat_smooth": 200,
+          "seed": dp.SEED, "verbosity": -1}
 
 
 def clock(column):
@@ -133,24 +141,57 @@ def _recent(events, asking, name, event_key, asking_key):
     )
 
 
-def _inbound(events):
-    """The aircraft's previous flight, if it was due at this origin within the last day."""
+def _progress(p, known_at):
+    """(has left, has landed, delay so far) at known_at of the flight in the columns p_*."""
+    left = F.coalesce(F.col(f"{p}_t") + F.col(f"{p}_dep_delay") <= known_at, F.lit(False))
+    landed = F.coalesce(F.col(f"{p}_arrival_t") + F.col(f"{p}_arr_delay") <= known_at, F.lit(False))
+    # Still in the air or at the gate although due: at least as late as it is overdue
+    delay = (
+        F.when(landed, F.col(f"{p}_arr_delay"))
+        .when(left, F.greatest(F.col(f"{p}_dep_delay"), known_at - F.col(f"{p}_arrival_t")))
+        .otherwise(F.greatest(known_at - F.col(f"{p}_t"), F.lit(0)))
+    )
+    return left, landed, delay
+
+
+def _aircraft(events):
+    """INBOUND and CHAIN: the aircraft's previous two flights, each if it was due where the next one starts, within a day."""
     tail = Window.partitionBy("tail").orderBy("t", "id")
-    columns = ("t", "arrival_t", "dep_delay", "arr_delay", "dest")
+    # A day of an aircraft starts at 4 in the morning, Atlanta's time
+    day = Window.partitionBy("tail", F.floor((F.col("t") - 240) / 1440)).orderBy("t", "id")
+    columns = ("t", "arrival_t", "dep_delay", "arr_delay", "origin", "dest")
     known_at = F.col("t") - HORIZON
+
+    def spare(turnaround):
+        return F.greatest(turnaround - TURN, F.lit(0))
+
+    turnaround, earlier_turnaround = F.col("t") - F.col("p_arrival_t"), F.col("p_t") - F.col("q_arrival_t")
+    follows = (F.col("p_dest") == F.col("origin")) & turnaround.between(0, 1440)
+    earlier_follows = follows & (F.col("q_dest") == F.col("p_origin")) & earlier_turnaround.between(0, 1440)
+    left, landed, delay = _progress("p", known_at)
+    _, _, earlier_delay = _progress("q", known_at)
+    # Until the previous flight leaves, it will be as late as the flight before it makes it, if not later already
+    handed_on = F.when(earlier_follows, earlier_delay - spare(earlier_turnaround))
+    expected = F.when(left | landed, delay).otherwise(F.greatest(delay, handed_on))
+    found = {
+        "turnaround": turnaround,
+        "inbound_dep_delay": F.when(F.col("p_t") + F.col("p_dep_delay") <= known_at, F.col("p_dep_delay")),
+        "inbound_arr_delay": F.when(F.col("p_arrival_t") + F.col("p_arr_delay") <= known_at, F.col("p_arr_delay")),
+        # Not landed although it should have: it is at least this late
+        "inbound_overdue": F.when(F.col("p_arrival_t") + F.coalesce("p_arr_delay", F.lit(0)) > known_at,
+                                  F.greatest(known_at - F.col("p_arrival_t"), F.lit(0))).otherwise(0),
+        "expected_late": expected - spare(turnaround),
+        "inbound_expected_delay": expected,
+        "inbound_waiting": F.when(left | landed, 0).otherwise(F.greatest(known_at - F.col("p_t"), F.lit(0))),
+        "inbound_state": left.cast("int") + landed.cast("int"),  # 0 not left, 1 in the air, 2 landed
+    }
     return (
         events.filter(F.col("tail").isNotNull())
-        .select("id", "t", "origin", *[F.lag(c).over(tail).alias(f"p_{c}") for c in columns])
-        .filter((F.col("p_dest") == F.col("origin")) & (F.col("t") - F.col("p_arrival_t")).between(0, 1440))
-        .select(
-            "id",
-            (F.col("t") - F.col("p_arrival_t")).alias("turnaround"),
-            F.when(F.col("p_t") + F.col("p_dep_delay") <= known_at, F.col("p_dep_delay")).alias("inbound_dep_delay"),
-            F.when(F.col("p_arrival_t") + F.col("p_arr_delay") <= known_at, F.col("p_arr_delay")).alias("inbound_arr_delay"),
-            # Not landed although it should have: it is at least this late
-            F.when(F.col("p_arrival_t") + F.coalesce("p_arr_delay", F.lit(0)) > known_at,
-                   F.greatest(known_at - F.col("p_arrival_t"), F.lit(0))).otherwise(0).alias("inbound_overdue"),
-        )
+        .select("id", "t", "origin", (F.row_number().over(day) - 1).alias("aircraft_leg"),
+                *[F.lag(c, k).over(tail).alias(f"{p}_{c}") for k, p in ((1, "p"), (2, "q")) for c in columns])
+        .select("id", "aircraft_leg", *[F.when(follows, value).alias(name) for name, value in found.items()],
+                F.when(earlier_follows, earlier_delay).alias("earlier_delay"),
+                F.when(earlier_follows, earlier_turnaround).alias("earlier_turnaround"))
     )
 
 
@@ -167,7 +208,22 @@ def features(events: DataFrame, asking: DataFrame) -> DataFrame:
         ("dest", ["origin"], ["dest"]),  # departures from the destination in the same hours
     ):
         found = found.join(_recent(events, asking, name, event_key, asking_key), "id", "left")
-    return found.join(_inbound(events), "id", "left").select("id", *SAME_DAY)
+    return found.join(_aircraft(events), "id", "left").select("id", *SAME_DAY)
+
+
+def airline_and_airport_codes(frame):
+    """The names encode() numbers, from the training flights."""
+    airports = set(frame["Origin"].unique()) | set(frame["Dest"].unique())
+    return {"airline": sorted(frame["Reporting_Airline"].unique()), "airport": sorted(airports)}
+
+
+def encode(frame, codes):
+    """Add the WHO inputs to a pandas frame: the place of each name in codes, empty for a name not in it."""
+    for column, name in WHO.items():
+        known = codes["airline" if name == "Reporting_Airline" else "airport"]
+        numbers = pd.Categorical(frame[name], categories=known).codes
+        frame[column] = np.where(numbers < 0, np.nan, numbers).astype("float32")
+    return frame.drop(columns=list(WHO.values()))
 
 
 def build(spark, master, work):
@@ -196,7 +252,7 @@ def build(spark, master, work):
             target = target.join(rates, keys, "left").fillna(overall, subset=[name])
         (
             target.join(today, "id", "left")
-            .select(*KEYS, "label", *INPUTS)
+            .select(*KEYS, "Dest", "label", *dp.FEATURES, *SAME_DAY)
             .fillna(0, subset=dp.NUMERIC)
             .write.mode("overwrite").parquet(os.path.join(work, "features", str(year)))
         )
@@ -242,9 +298,12 @@ def train(work, output, train_rows=TRAIN_ROWS):
     import lightgbm as lgb
     import pyarrow.parquet as pq
 
+    names, numbers = list(WHO.values()), dp.FEATURES + SAME_DAY
+
     def load(year):
-        table = pq.read_table(os.path.join(work, "features", str(year)), columns=["label", *INPUTS])
-        return table.to_pandas().astype({c: "float32" for c in INPUTS})
+        table = pq.read_table(os.path.join(work, "features", str(year)), columns=["label", *numbers, *names],
+                              read_dictionary=names)  # names as numbers with a list, to save memory
+        return table.to_pandas().astype({c: "float32" for c in numbers})
 
     parts = []
     for year in dp.TRAIN_YEARS:
@@ -253,10 +312,13 @@ def train(work, output, train_rows=TRAIN_ROWS):
         del frame
     sample = pd.concat(parts, ignore_index=True)
     del parts
-    valid, test = load(dp.VALID_YEAR), load(dp.TEST_YEAR)
+    codes = airline_and_airport_codes(sample)
+    sample = encode(sample, codes)
+    valid, test = encode(load(dp.VALID_YEAR), codes), encode(load(dp.TEST_YEAR), codes)
     stop = valid.sample(min(len(valid), 1_000_000), random_state=1)
     logger.info("Training on %d flights", len(sample))
-    model = lgb.train(PARAMS, lgb.Dataset(sample[INPUTS], sample["label"]), num_boost_round=2000,
+    model = lgb.train(PARAMS, lgb.Dataset(sample[INPUTS], sample["label"], categorical_feature=list(WHO)),
+                      num_boost_round=2000,
                       valid_sets=[lgb.Dataset(stop[INPUTS], stop["label"])],
                       callbacks=[lgb.early_stopping(50, verbose=False)])
 
@@ -277,7 +339,7 @@ def train(work, output, train_rows=TRAIN_ROWS):
     meta = {
         "model": NAME, "version": f"{dt.datetime.now(dt.timezone.utc):%Y%m%d-%H%M%S}-{digest}", "threshold": threshold,
         "horizon_minutes": HORIZON, "lookback_minutes": LOOKBACK, "train_rows": len(sample),
-        "trees": model.best_iteration, "inputs": INPUTS,
+        "trees": model.best_iteration, "inputs": INPUTS, "codes": codes,
     }
     with open(os.path.join(output, "meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)

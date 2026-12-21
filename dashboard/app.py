@@ -967,6 +967,11 @@ INPUT_NAMES = {
     "airline_origin_rate": "Airline at departure airport: past late rate", "flight_rate": "Flight number: past late rate",
     "inbound_dep_delay": "Previous flight: departure delay", "inbound_arr_delay": "Previous flight: arrival delay",
     "inbound_overdue": "Previous flight: overdue", "turnaround": "Time on ground before this flight",
+    "expected_late": "Expected delay from a late aircraft", "inbound_expected_delay": "Previous flight: expected delay",
+    "inbound_waiting": "Previous flight: waiting to leave", "inbound_state": "Previous flight: not left, in the air or landed",
+    "earlier_delay": "Flight before the previous one: delay",
+    "earlier_turnaround": "Time on ground before the previous flight", "aircraft_leg": "Aircraft's flights earlier that day",
+    "airline_code": "Airline", "origin_code": "Departure airport", "dest_code": "Arrival airport",
     **{f"{group}_{what}": f"{where}: {measure}, last 3 h"
        for group, where in (("origin", "Departure airport"), ("dest", "Arrival airport"), ("airline", "Airline"),
                             ("airline_origin", "Airline at departure airport"))
