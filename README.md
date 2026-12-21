@@ -48,7 +48,7 @@ flowchart LR
 | Speed | Replayed BTS flights through Kafka into windowed statistics; the delay probability of each replayed flight; the API into BigQuery (`spark_consumer.py`) is the cloud variant, never run | `streaming/`, `aviation_stack/`, `ml/score_stream.py` |
 | Serving | Views defined once in SQL, for BigQuery and Spark | `us_bearu_monthly/app/sql/`, `serving/` |
 | Analysis | Charts over the whole history, abnormal cancellation days, arrival delay prediction; model versions kept in a registry | `analytics/`, `ml/` |
-| Presentation | Streamlit dashboard with the tabs Overview, Live flights, Replayed flights, History, Unusual days, Delay prediction; Kibana dashboard over the stream's results | `dashboard/`, `elasticsearch/kibana/` |
+| Presentation | Streamlit dashboard with the tabs Overview, Live flights, Replayed flights, History, Unusual days, Delay prediction, System; Kibana dashboard over the stream's results | `dashboard/`, `elasticsearch/kibana/` |
 | Storage | HDFS for the history and the stream checkpoint; Cassandra and Elasticsearch for the stream's results; the CAP trade-off measured on three Cassandra nodes | `k8s/hdfs*.yaml`, `streaming/cassandra_schema.cql`, `elasticsearch/`, `k8s/elk.yaml`, `cap/` ([docs/cap](docs/cap/README.md)) |
 | Infrastructure | Local Kubernetes cluster, Google Cloud scripts, CI | `k8s/`, `setup/`, `.github/` |
 
@@ -215,6 +215,7 @@ bash run_local.sh infra     # Kafka, Elasticsearch, Kibana
 bash run_local.sh batch     # batch views, analysis, abnormal days, delay models (once; SAME_DAY=0 on a small machine)
 bash run_local.sh stream    # replay 19-20 July 2024, windows, check against batch, delay scores
 bash run_local.sh live      # optional: one AviationStack request into the Live flights tab
+bash run_local.sh faa       # optional: delays and closures the FAA reports now (no key)
 bash run_local.sh ui        # dashboard
 bash run_local.sh down      # stop everything; results stay in out/
 ```
@@ -282,6 +283,7 @@ docker build -f dashboard/dockerfile -t aero-dashboard .
 docker run -p 8501:8501 -v "$PWD/out:/out" \
     -e AERO_SERVING=/out/serving -e AERO_STREAM=/out/stream -e AERO_ANALYTICS=/out/analytics \
     -e AERO_ANOMALY=/out/anomaly -e AERO_MODEL=/out/delay_model \
+    -e AERO_SHARED=/out \
     -e AERO_KIBANA_URL="http://localhost:5601/app/dashboards#/view/aero-speed-layer" aero-dashboard
 ```
 

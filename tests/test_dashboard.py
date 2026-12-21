@@ -1,6 +1,7 @@
 """The Streamlit dashboard, run headless over small result folders."""
 
 import datetime as dt
+import importlib.util
 import json
 import os
 import time
@@ -20,7 +21,7 @@ APP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 
 def folders(tmp_path, monkeypatch):
     """Empty result folders, the dashboard reads them through these variables."""
     for variable, name in (("AERO_SERVING", "serving"), ("AERO_ANALYTICS", "analytics"), ("AERO_ANOMALY", "anomaly"),
-                           ("AERO_MODEL", "model"), ("AERO_STREAM", "stream")):
+                           ("AERO_MODEL", "model"), ("AERO_STREAM", "stream"), ("AERO_SHARED", "shared")):
         (tmp_path / name).mkdir()
         monkeypatch.setenv(variable, str(tmp_path / name))
     monkeypatch.delenv("AERO_CASSANDRA", raising=False)
@@ -150,7 +151,7 @@ def texts(elements):
 def test_runs_with_no_results_at_all(folders):
     app = run()
     assert not app.exception
-    assert len(app.tabs) == 6
+    assert len(app.tabs) == 7
     assert "No streaming results yet" in texts(app.info)
 
 
@@ -380,3 +381,49 @@ def test_ten_random_flights_are_checked_against_what_happened(folders):
     assert "Right on all 100 flights: Logistic regression 80%" in texts(app.caption)
     app.button(key="sample_again").click().run()
     assert list(sample(app)["flight"]) != list(first["flight"])
+
+
+def test_airport_status_leaves_notices_for_some_aircraft_aside(folders):
+    (folders / "shared" / "faa").mkdir()
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    item = {"detail": "", "reason": "", "until": "", "faa_text": "!LAX AD AP CLSD TO NON SKED"}
+    (folders / "shared" / "faa" / "status.json").write_text(json.dumps({
+        "update_time": now, "polled_at": now, "missing": 0, "items": [
+            {**item, "airport": "LGA", "problem": "Departure delays", "airlines": True},
+            {**item, "airport": "LAX", "problem": "Closed to some aircraft", "airlines": False}]}), encoding="utf-8")
+    app = run()
+    assert not app.exception
+    counts = {m.label: m.value for m in app.metric}
+    assert (counts["Airports with delays"], counts["Airport closures"]) == ("1", "0")
+    assert list(next(d.value for d in app.dataframe if "problem" in d.value.columns)["airport"]) == ["LGA"]
+
+
+def test_the_system_tab_says_what_has_run_and_whether_it_agrees(folders):
+    groups = {"windows": 10, "windows_that_differ": 0}
+    (folders / "stream" / "verification.json").write_text(json.dumps({
+        **groups, "airline_windows": groups,
+        "elasticsearch": {"airport_windows": {"windows": 10, "windows_that_differ": 3}, "airline_windows": groups}}),
+        encoding="utf-8")
+    app = run()
+    assert not app.exception
+    parts = next(d.value for d in app.dataframe if "part" in d.value.columns).set_index("part")
+    assert parts.loc["Stream equals batch", "state"] == "✅ ok"
+    assert parts.loc["Elasticsearch equals batch", "state"] == "❌ differs"
+    assert parts.loc["Elasticsearch equals batch", "result"] == "3 of 20 results differ"
+    assert parts.loc["Replay into Kafka", "state"] == "⚪ not run"
+
+
+def test_the_cap_results_tell_old_values_from_refusals(folders):
+    charts = [json.loads(c.proto.spec) for c in run().get("arrow_vega_lite_chart")]
+    titles = [c.get("title") for c in charts]
+    assert "Writing" in titles and "Reading" in titles
+
+    spec = importlib.util.spec_from_file_location("aero_dashboard", APP)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    rows = module.cap_results().set_index(["situation", "kind", "level"])["got"]
+    assert rows["2. node3 cut off: node3", "read", "ONE"] == "Old value"
+    assert rows["2. node3 cut off: node3", "read", "QUORUM"] == "Refused"
+    assert rows["2. node3 cut off: node1", "read", "QUORUM"] == "Answered"
+    assert rows["5. everyone back: node2", "read", "QUORUM"] == "Old value"  # the write at ONE is not seen
+    assert rows["5. everyone back: node2", "read", "ALL"] == "Answered"
