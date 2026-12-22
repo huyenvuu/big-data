@@ -80,8 +80,8 @@ def hadoop_job(task_id, script, **kwargs):
         service_account_name=jobs.TASK_SERVICE_ACCOUNT,
         cmds=["bash", "-c"],
         arguments=[script],
-        # root owns HDFS: making and opening its folders needs that name
-        env_vars=[k8s.V1EnvVar(name="HADOOP_USER_NAME", value="root"),
+        # the NameNode runs as hadoop, the HDFS superuser: only it may chmod folders Spark (user spark) made
+        env_vars=[k8s.V1EnvVar(name="HADOOP_USER_NAME", value="hadoop"),
                   k8s.V1EnvVar(name="HADOOP_CLIENT_OPTS", value="-Xmx512m")],
         volumes=volumes,
         volume_mounts=mounts,
