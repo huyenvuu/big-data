@@ -28,6 +28,8 @@ spec:
             - {name: AERO_MODEL, value: /shared/delay_model}
             - {name: AERO_ANALYTICS, value: /shared/analytics}
             - {name: AERO_ANOMALY, value: /shared/anomaly}
+            # The small result files of the System tab: views/boundary.json, mr/compare.json, faa/status.json
+            - {name: AERO_SHARED, value: /shared}
             # Read windows from Cassandra too; harmless when it is stopped (the tab says it did not answer)
             - {name: AERO_CASSANDRA, value: "cassandra.aero.svc.cluster.local:9042"}
             # The link the dashboard shows; the browser opens it, so it is the forwarded address
