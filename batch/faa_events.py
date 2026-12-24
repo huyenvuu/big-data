@@ -1,36 +1,3 @@
-"""FAA events: the airport restrictions the FAA reported, as a table and a daily batch view.
-
-The FAA NAS Status API serves only what is in force now, never the past. aviation_stack/faa_poller.py
-sends it to Kafka (aviation.faa) every 300 s and batch/archiver.py keeps the messages in HDFS, so the
-history the FAA does not keep is built here, from the archive, and recomputed whole on every run.
-
-Input (the archive of aviation.faa, one JSON message per row in `value`):
-  * faa_status: an item when it first appears (ground delay program, ground stop, airport closure,
-    arrival/departure delays), with its airport, category and fields (Reason, Avg, Max, Start, ...);
-  * snapshot: the ids of every item in force at one FAA Update_Time.
-
-Output, two batch views next to the others (default hdfs:///views):
-  faa_events         one row per item: airport, kind, reason, delays in minutes, first_seen,
-                     last_seen (last snapshot that listed it), ended_at (first snapshot that no longer
-                     did; empty while in force), hours, active
-  faa_airport_daily  one row per airport and UTC day, for days already closed: the hours each kind of
-                     restriction was in force, the number of items and the largest delays. Keyed by
-                     (airport, flight_date) like the airport windows, so the serving layer can put
-                     restrictions next to delay and cancellation rates
-
-Times are what the poller saw: first_seen is when an item first appeared to it, not the FAA's own
-start (Start/Reopen are kept as text: they carry no year), and the real end lies between last_seen
-and ended_at (one poll apart, about 5 minutes). A day is closed once a snapshot of a later day exists;
-the current day belongs to the speed layer.
-
-Closures "CLSD TO ..." close an airport only to some aircraft (general aviation, transients, VTOL)
-and last months; they are kept apart (closure_partial), or they would hide the closures that stop
-airline flights.
-
-Usage (on the cluster, after `TOPIC=aviation.faa bash k8s/archiver.sh`):
-  python -m batch.faa_events --raw hdfs://.../raw/aviation/aviation.faa --output hdfs://.../views
-"""
-
 import argparse
 import logging
 
