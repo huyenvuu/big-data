@@ -6,6 +6,7 @@
 #   bash run_local.sh batch     batch views, analysis, abnormal days, and the delay models if there are none
 #   bash run_local.sh stream    replay flights into Kafka, compute windows, check them, score delays
 #   bash run_local.sh live      one AviationStack request into the Live flights tab (key in aviation_stack/.env)
+#   bash run_local.sh faa       the delays and closures the FAA reports now, into the Live flights tab (no key)
 #   bash run_local.sh ui        build and start the dashboard
 #   bash run_local.sh down      stop the containers (out/ and the Elasticsearch data are kept)
 #
@@ -100,7 +101,8 @@ stream() {
     >/dev/null
   rm -rf out/stream
   step "Replay $START to $END into Kafka"
-  "${PY[@]}" -m streaming.replay --master out/history --start "$START" --end "$END" --duplicate-fraction 0.02
+  "${PY[@]}" -m streaming.replay --master out/history --start "$START" --end "$END" --duplicate-fraction 0.02 \
+    --progress out/stream/replay.json
   step "Windows and alerts"
   spark "--packages $KAFKA_PACKAGE --jars $ES_JAR" streaming.window_stats --output out/stream \
     --baseline out/serving/batch_route --available-now --elasticsearch "$ES"
@@ -140,13 +142,21 @@ live() {
   spark "" serving.local_serving --speed-only --speed out/aviation_flights_us --output out/serving
 }
 
+faa() {
+  step "One FAA status request"
+  "${PY[@]}" -m aviation_stack.faa_poller --once
+  step "Kafka to out/faa/status.json"
+  "${PY[@]}" -m streaming.faa_status --output out/faa/status.json
+}
+
 ui() {
   step "Dashboard image"
   docker build -q -f dashboard/dockerfile -t aero-dashboard .
   docker rm -f aero-dashboard >/dev/null 2>&1 || true
   docker run -d --name aero-dashboard -p 8501:8501 -v "$PWD/out:/out" \
     -e AERO_SERVING=/out/serving -e AERO_STREAM=/out/stream -e AERO_ANALYTICS=/out/analytics \
-    -e AERO_ANOMALY=/out/anomaly -e AERO_MODEL=/out/delay_model -e AERO_KIBANA_URL="$KIBANA" aero-dashboard
+    -e AERO_ANOMALY=/out/anomaly -e AERO_MODEL=/out/delay_model -e AERO_SHARED=/out \
+    -e AERO_KIBANA_URL="$KIBANA" aero-dashboard
   printf '\nStreamlit: http://localhost:8501\nKibana:    %s\nKafdrop:   http://localhost:9000\n' "$KIBANA"
 }
 
@@ -157,6 +167,6 @@ down() {
 }
 
 case "${1:-}" in
-  infra | batch | stream | live | ui | down) "$1" ;;
-  *) sed -n 2,13p "$0"; exit 1 ;;
+  infra | batch | stream | live | faa | ui | down) "$1" ;;
+  *) sed -n 2,14p "$0"; exit 1 ;;
 esac

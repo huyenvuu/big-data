@@ -205,7 +205,9 @@ def with_same_day(model_folder, tmp_path_factory):
     work = tmp_path_factory.mktemp("work")
     chance = np.random.default_rng(1)
     for year in (2021, 2022, 2023, 2024):
-        frame = pd.DataFrame(chance.random((4000, len(same_day.INPUTS))), columns=same_day.INPUTS)
+        numbers = delay_prediction.FEATURES + same_day.SAME_DAY
+        frame = pd.DataFrame(chance.random((4000, len(numbers))), columns=numbers)
+        frame["Reporting_Airline"], frame["Origin"], frame["Dest"] = "DL", chance.choice(AIRPORTS, 4000), AIRPORTS[0]
         frame["label"] = (frame["origin_late_rate"] > 0.5).astype(float)
         (work / "features" / str(year)).mkdir(parents=True)
         frame.to_parquet(work / "features" / str(year) / "part-0.parquet", index=False)
@@ -229,3 +231,27 @@ def test_the_same_day_model_goes_in_front_and_keeps_the_schedule_one(spark, with
     assert 0 < found["DL2"]["schedule_probability"] < 1
     assert "id" not in found["DL2"].asDict()
     assert len(glob.glob(str(tmp_path / "recent" / "batch_id=*"))) == 2
+
+
+def test_the_same_day_model_hears_of_landings_after_the_departure(spark, with_same_day, tmp_path, monkeypatch):
+    model, tables, about = score_stream.load_model(str(with_same_day))
+    today = score_stream.SameDay(str(with_same_day / "same_day"))
+    write = score_stream.batch_writer(str(tmp_path), model, tables, about, today=today)
+    seen = []
+    features = same_day.features
+    monkeypatch.setattr(same_day, "features", lambda known, asking: seen.append(known.collect()) or features(known, asking))
+
+    departed1, landed1 = lifecycle(1, 800, arrival_delay=40.0)
+    departed2 = lifecycle(2, 815)[0]
+    batches = [[departed1, departed2], [landed1, lifecycle(3, 1500)[0]]]
+    for batch_id, sent in enumerate(batches):
+        messages = score_stream.flights(parse_events(records(spark, sent)), AIRPORTS)
+        scheduled = messages.filter("status = 'active'")
+        write(score_stream.with_final_events(scheduled, messages), batch_id)
+
+    # Still in the air when first seen; DL1's arrival delay once its landing came, DL2 still up
+    first, second = ([r["arr_delay"] for r in sorted(rows, key=lambda r: r["t"])] for rows in seen)
+    assert first == [score_stream.NOT_LANDED] * 2
+    assert second == [40.0, score_stream.NOT_LANDED, score_stream.NOT_LANDED]
+    predictions = spark.read.parquet(str(tmp_path / "predictions")).collect()
+    assert sorted(r["flight"] for r in predictions) == ["DL1", "DL2", "DL3"]  # a landing is not scored again

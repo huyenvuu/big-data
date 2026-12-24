@@ -53,6 +53,43 @@ def test_the_aircrafts_previous_flight_is_seen_as_far_as_it_got(spark, dep_delay
     assert (found["turnaround"], found["inbound_dep_delay"], found["inbound_arr_delay"], found["inbound_overdue"]) == expected
 
 
+@pytest.mark.parametrize("earlier, inbound, expected", [
+    # Asked at 880. The earlier flight is due 420-500, the inbound one 560-800: 60 minutes on the ground before it, 200 after
+    ((80.0, 100.0), (75.0, 70.0), (-95, 70, 0, 2, 100)),  # landed, 70 late, and 165 to spare
+    ((80.0, 100.0), (250.0, 240.0), (85, 250, 0, 1, 100)),  # left at 810, so still in the air
+    ((0.0, 0.0), (400.0, 390.0), (155, 320, 320, 0, 0)),  # still at the gate, 320 after its time
+    ((450.0, 450.0), (440.0, 430.0), (260, 425, 320, 0, 450)),  # its aircraft only left at 870: 450 late, 25 to spare
+])
+def test_the_delay_an_aircraft_brings_along(spark, earlier, inbound, expected):
+    rows = [(1, 1000, 1100, "DL", "N1", "ATL", "JFK", 0.0, 0.0, 0.0),
+            (2, 560, 800, "DL", "N1", "BOS", "ATL", *inbound, 0.0),
+            (3, 420, 500, "DL", "N1", "MIA", "BOS", *earlier, 0.0),
+            (4, 100, 200, "DL", "N1", "BOS", "MIA", 0.0, 0.0, 0.0)]  # before 4 in the morning: the day before
+    found = inputs(spark, rows, 1)
+    names = ("expected_late", "inbound_expected_delay", "inbound_waiting", "inbound_state", "earlier_delay")
+    assert tuple(found[n] for n in names) == expected
+    assert (found["earlier_turnaround"], found["aircraft_leg"]) == (60, 2)
+
+
+def test_an_aircraft_that_came_another_way_brings_no_delay(spark):
+    rows = [(1, 1000, 1100, "DL", "N1", "ATL", "JFK", 0.0, 0.0, 0.0),
+            (2, 560, 800, "DL", "N1", "BOS", "MIA", 90.0, 90.0, 0.0)]  # last seen in Miami
+    found = inputs(spark, rows, 1)
+    assert [found[n] for n in same_day.INBOUND + same_day.CHAIN[:-1]] == [None] * 10
+    assert found["aircraft_leg"] == 1
+
+
+def test_a_name_the_training_did_not_have_is_left_empty():
+    seen = pd.DataFrame({"Reporting_Airline": ["DL", "AA"], "Origin": ["ATL", "JFK"], "Dest": ["JFK", "BOS"]})
+    codes = same_day.airline_and_airport_codes(seen)
+    assert codes == {"airline": ["AA", "DL"], "airport": ["ATL", "BOS", "JFK"]}
+    new = pd.DataFrame({"Reporting_Airline": ["DL", "XX"], "Origin": ["BOS", "ATL"], "Dest": ["ZZZ", "JFK"]})
+    found = same_day.encode(new, codes)
+    assert found["origin_code"].tolist() == [1, 0]
+    assert found["airline_code"][0] == 1 and np.isnan(found["airline_code"][1])
+    assert np.isnan(found["dest_code"][0]) and found["dest_code"][1] == 2
+
+
 def bts(origin, dest, dep, arr, elapsed, delay=7.0, number="1", tail="N9"):
     return {"Year": 2024, "Month": 7, "FlightDate": dt.date(2024, 7, 19), "Reporting_Airline": "DL",
             "Flight_Number_Reporting_Airline": number, "Origin": origin, "Dest": dest, "CRSDepTime": dep, "DepDelay": delay,

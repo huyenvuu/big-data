@@ -3,3 +3,5 @@
 !dashboard/requirements.txt
 !dashboard/app.py
 !ml/portable.py
+!docs/cap/results.md
+!docs/cluster/evidence/mapreduce_compare.json

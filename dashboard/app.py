@@ -8,6 +8,8 @@ Folders are given by environment variables:
   AERO_STREAM     output of streaming.window_stats, and of ml.score_stream in predictions/
   AERO_CASSANDRA  host:port of the Cassandra that streaming.window_stats --cassandra writes to (optional)
   AERO_KIBANA_URL address of the Kibana that shows the same stream (optional)
+  AERO_SHARED     folder of the small result files: faa/status.json (streaming.faa_status),
+                  mr/compare.json (mapreduce.compare), views/boundary.json (streaming.boundary)
 
 Run: streamlit run dashboard/app.py
 """
@@ -15,12 +17,14 @@ Run: streamlit run dashboard/app.py
 import datetime as dt
 import json
 import os
+import re
 import socket
 import sys
 import time
 
 import altair as alt
 import pandas as pd
+import pyarrow.dataset as parquet
 import streamlit as st
 
 # ml/portable.py is next to dashboard/ in the repository, and next to app.py in the image
@@ -34,6 +38,7 @@ MODEL = os.environ.get("AERO_MODEL", "ml/output/delay_model")
 STREAM = os.environ.get("AERO_STREAM", "output/stream")
 CASSANDRA = os.environ.get("AERO_CASSANDRA")
 KIBANA = os.environ.get("AERO_KIBANA_URL")
+SHARED = os.environ.get("AERO_SHARED", "output")
 
 # Colour-vision-safe categorical order; a series keeps its colour everywhere
 BLUE, ORANGE, AQUA, YELLOW, MAGENTA = "#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac"
@@ -155,6 +160,76 @@ def layer_comparison(live):
         show(*charts)
     else:
         chart_card(charts[0], use_container_width=True)
+
+
+def ago(moment):
+    """How long ago a time (aware datetime, or seconds since 1970) was, in words."""
+    if isinstance(moment, dt.datetime):
+        moment = moment.timestamp()
+    minutes = max(int((time.time() - moment) / 60), 0)
+    if minutes < 60:
+        return f"{minutes} min ago" if minutes else "just now"
+    return f"{minutes // 60} h ago" if minutes < 48 * 60 else f"{minutes // 1440} days ago"
+
+
+def shared_json(*path):
+    """A small result file in the shared folder: (content, when it was written), or (None, None)."""
+    name = os.path.join(SHARED, *path)
+    try:
+        with open(name, encoding="utf-8") as f:
+            return json.load(f), os.path.getmtime(name)
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return None, None
+
+
+@st.fragment(run_every="30s")
+def airport_status():
+    """Delays and closures the FAA reports now (streaming.faa_status), with each airport's usual late rate."""
+    section("US airports right now (FAA)")
+    status, _ = shared_json("faa", "status.json")
+    if status is None:
+        st.info("No airport status yet. Run: bash run_local.sh faa")
+        return
+    items = pd.DataFrame(status["items"], columns=["airport", "problem", "detail", "reason", "until", "airlines", "faa_text"])
+    items["airlines"] = items["airlines"].astype(bool)
+    now, others = items[items["airlines"]].copy(), items[~items["airlines"]]
+    closed = now["problem"].str.startswith("Closed")
+    polled = dt.datetime.fromisoformat(status["polled_at"])
+    a, b, c = st.columns(3)
+    a.metric("Airports with delays", now.loc[~closed, "airport"].nunique())
+    b.metric("Airport closures", now.loc[closed, "airport"].nunique())
+    c.metric("Checked", ago(polled))
+    if time.time() - polled.timestamp() > 3600:
+        st.warning("This status is old. Run: bash run_local.sh faa")
+    if now.empty:
+        st.success("No delays or closures reported.")
+    else:
+        routes = view("batch_route")
+        if routes is not None:
+            routes = routes.dropna(subset=["dep_delay15_rate"])
+            late = (routes["dep_delay15_rate"] * routes["flights"]).groupby(routes["origin"]).sum()
+            now["usual"] = now["airport"].map(100 * late / routes.groupby("origin")["flights"].sum())
+        else:
+            now["usual"] = None
+        table_card(
+            now[["airport", "problem", "detail", "reason", "until", "usual"]],
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "airport": "Airport",
+                "problem": "Problem",
+                "detail": "Detail",
+                "reason": "Reason",
+                "until": "Until",
+                "usual": st.column_config.NumberColumn("Usually leaves late (%)", format="%.0f"),
+            },
+        )
+    if len(others):
+        with st.expander(f"{len(others)} notices that only limit some aircraft, not airline flights"):
+            st.dataframe(others[["airport", "until", "faa_text"]], hide_index=True, use_container_width=True,
+                         column_config={"airport": "Airport", "until": "Until", "faa_text": "FAA notice"})
+    if status["missing"]:
+        st.caption(f"{status['missing']} older notices are in force but no longer in Kafka.")
 
 
 @st.fragment(run_every="30s")
@@ -892,6 +967,11 @@ INPUT_NAMES = {
     "airline_origin_rate": "Airline at departure airport: past late rate", "flight_rate": "Flight number: past late rate",
     "inbound_dep_delay": "Previous flight: departure delay", "inbound_arr_delay": "Previous flight: arrival delay",
     "inbound_overdue": "Previous flight: overdue", "turnaround": "Time on ground before this flight",
+    "expected_late": "Expected delay from a late aircraft", "inbound_expected_delay": "Previous flight: expected delay",
+    "inbound_waiting": "Previous flight: waiting to leave", "inbound_state": "Previous flight: not left, in the air or landed",
+    "earlier_delay": "Flight before the previous one: delay",
+    "earlier_turnaround": "Time on ground before the previous flight", "aircraft_leg": "Aircraft's flights earlier that day",
+    "airline_code": "Airline", "origin_code": "Departure airport", "dest_code": "Arrival airport",
     **{f"{group}_{what}": f"{where}: {measure}, last 3 h"
        for group, where in (("origin", "Departure airport"), ("dest", "Arrival airport"), ("airline", "Airline"),
                             ("airline_origin", "Airline at departure airport"))
@@ -1284,6 +1364,173 @@ def overview_tab(days):
         )
 
 
+def recorded(*path):
+    """A file of docs/, next to dashboard/ in the repository and next to app.py in the image."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for root in (os.path.dirname(here), here):
+        name = os.path.join(root, "docs", *path)
+        if os.path.exists(name):
+            return name
+    return None
+
+
+def rows_in(folder):
+    """(rows, when last written) of a Parquet folder without reading it, or (0, None)."""
+    try:
+        return parquet.dataset(folder).count_rows(), os.path.getmtime(folder)
+    except (FileNotFoundError, OSError, ValueError):
+        return 0, None
+
+
+RECORDED = "12 Dec 2026"  # the run behind docs/cluster/evidence/mapreduce_compare.json
+
+
+def mapreduce_report():
+    """mapreduce.compare's last report, else the one recorded in docs/. Returns (report, when written)."""
+    report, written = shared_json("mr", "compare.json")
+    if report is None and recorded("cluster", "evidence", "mapreduce_compare.json"):
+        with open(recorded("cluster", "evidence", "mapreduce_compare.json"), encoding="utf-8") as f:
+            report = json.load(f)
+    return report, written
+
+
+@st.fragment(run_every="10s")
+def system_parts(days):
+    """Each part of the pipeline with the last result it left."""
+    parts = []
+
+    def part(name, what, result, written, good=True):
+        mark = "⚪ not run" if result is None else "✅ ok" if good else "❌ differs"
+        parts.append({"state": mark, "part": name, "what": what, "result": result or "",
+                      "written": ago(written) if written else ""})
+
+    history = None
+    if days is not None:
+        history = f"{days['flights'].sum():,.0f} flights, up to {days['flight_date'].max():%d %b %Y}"
+    part("History", "Batch layer", history, rows_in(os.path.join(SERVING, "batch_daily"))[1])
+
+    boundary, written = shared_json("views", "boundary.json")
+    moved = boundary and boundary.get("boundary")
+    part("Stream moved into history", "Batch layer", f"days up to {moved}" if moved else None, written)
+
+    report, written = mapreduce_report()
+    differ = None if report is None else report["dates_differing_mapreduce_vs_spark"]
+    part("MapReduce check", "Batch layer", None if report is None else f"{differ} of {report['dates']} days differ from Spark",
+         written, not differ)
+    if report is not None and not written:
+        parts[-1]["written"] = RECORDED
+
+    replayed = json_file("replay.json")
+    part("Replay into Kafka", "Speed layer",
+         f"{replayed['sent']:,} of {replayed['messages']:,} messages sent" if replayed else None,
+         os.path.getmtime(os.path.join(STREAM, "replay.json")) if replayed else None)
+    windows, written = rows_in(os.path.join(STREAM, "airport_windows"))
+    part("Counting per hour", "Speed layer", f"{windows:,} airport hours" if windows else None, written)
+    scored, written = rows_in(os.path.join(STREAM, "predictions"))
+    part("Delay predictions", "Speed layer", f"{scored:,} flights" if scored else None, written)
+
+    checked = json_file("verification.json")
+    written = os.path.getmtime(os.path.join(STREAM, "verification.json")) if checked else None
+    for name, found in (("Stream equals batch", checked), ("Elasticsearch equals batch", (checked or {}).get("elasticsearch"))):
+        result, differ = None, 0
+        if found:
+            groups = [found.get("airport_windows", found), found["airline_windows"]]
+            differ = sum(g["windows_that_differ"] for g in groups)
+            result = f"{differ:,} of {sum(g['windows'] for g in groups):,} results differ"
+        part(name, "Check", result, written, not differ)
+
+    flights, written = rows_in(os.path.join(SERVING, "serving_live_flights"))
+    part("Live flights", "Live source", f"{flights:,} flights (AviationStack)" if flights else None, written)
+    status, written = shared_json("faa", "status.json")
+    part("Airport status", "Live source", f"{len(status['items'])} notices (FAA)" if status else None, written)
+
+    section("What has run")
+    table_card(
+        pd.DataFrame(parts)[["state", "part", "what", "result", "written"]],
+        hide_index=True,
+        use_container_width=True,
+        height=35 * (len(parts) + 1) + 3,
+        column_config={"state": "State", "part": "Part", "what": "Layer", "result": "Last result", "written": "Written"},
+    )
+
+
+def mapreduce_chart():
+    report, written = mapreduce_report()
+    if report is None:
+        return
+    section("MapReduce vs Spark: same job, same data")
+    differ = report["dates_differing_mapreduce_vs_spark"]
+    data = pd.DataFrame({"engine": ["MapReduce", "Spark"],
+                         "seconds": [report["mapreduce_seconds"], report["spark_seconds_same_csv"]]})
+    base = alt.Chart(data).encode(y=alt.Y("engine:N", title=None, sort=None, axis=alt.Axis(labelOverlap=False)),
+                                  x=alt.X("seconds:Q", title="Seconds"))
+    bar = base.mark_bar(color=BLUE, cornerRadiusEnd=4).encode(
+        tooltip=["engine:N", alt.Tooltip("seconds:Q", format=".1f")])
+    label = base.mark_text(align="left", dx=6, fontSize=13, color="#334155").encode(
+        text=alt.Text("seconds:Q", format=".1f"))
+    left, right = st.columns([2, 1])
+    card(left, (bar + label).properties(height=190, title="Seconds to count flights per day"))
+    right.metric("Days with a different result", f"{differ} of {report['dates']}")
+    right.metric("Flights read", f"{report['flights']:,}")
+    when = "" if written else f"Recorded run, {RECORDED}. "
+    st.caption(f"{when}Not an equal race: MapReduce ran in one process, Spark on 2 executors already started.")
+
+
+def cap_results():
+    """docs/cap/results.md as rows, each marked with what the request got."""
+    path = recorded("cap", "results.md")
+    if path is None:
+        return None
+    with open(path, encoding="utf-8") as f:
+        text = f.read()
+    steps = dict(re.findall(r"(\d) ([^;.|]+)[;.]", re.search(r"Steps: (.+?\.)\n", text, re.S).group(1)))
+    rows, newest = [], None
+    for step, node, operation, level, result in re.findall(
+            r"^\| (\d) \| (node\d) \| (\w+(?: [\d.]+)?) \| (\w+) \| (.+?) \|$", text, re.M):
+        kind, _, value = operation.partition(" ")
+        if "refused" in result:
+            got, label = "Refused", "refused"
+        elif kind == "write":
+            got, label, newest = "Answered", f"{value} saved", float(value)
+        else:
+            value = re.search(r"[\d.]+", result).group()
+            fresh = float(value) == newest
+            got, label = ("Answered" if fresh else "Old value"), (value if fresh else f"{value} (old)")
+        rows.append({"situation": f"{step}. {steps[step].strip()}: {node}", "kind": kind, "level": level,
+                     "got": got, "label": label})
+    return pd.DataFrame(rows)
+
+
+def cap_chart():
+    results = cap_results()
+    if results is None:
+        return
+    section("CAP test: 3 Cassandra nodes, some cut off from the network")
+    charts = []
+    for kind, title in (("write", "Writing"), ("read", "Reading")):
+        data = results[results["kind"] == kind]
+        base = alt.Chart(data).encode(
+            x=alt.X("level:N", title="Copies that must answer", sort=["ONE", "QUORUM", "ALL"],
+                    scale=alt.Scale(domain=["ONE", "QUORUM", "ALL"]), axis=alt.Axis(labelAngle=0, orient="top")),
+            y=alt.Y("situation:N", title=None, sort=None, axis=alt.Axis(labelLimit=240, labelOverlap=False)))
+        tiles = base.mark_rect(stroke="white", strokeWidth=3, cornerRadius=4).encode(
+            color=alt.Color("got:N", title=None, scale=alt.Scale(
+                domain=["Answered", "Old value", "Refused"], range=["#bfe6d2", "#ffd58a", "#f3b4b4"]),
+                legend=alt.Legend(orient="bottom")),
+            tooltip=["situation:N", "level:N", "got:N", "label:N"])
+        words = base.mark_text(fontSize=12, color="#1e293b").encode(text="label:N")
+        charts.append((tiles + words).properties(title=title, height=36 * data["situation"].nunique() + 150))
+    show(*charts)
+    st.caption("ONE always answered, sometimes with an old value. QUORUM (2 of 3) refused when too few nodes could be reached. "
+               "In step 5 QUORUM is old too: 0.70 had been saved on one node only.")
+
+
+def system_tab(days):
+    system_parts(days)
+    mapreduce_chart()
+    cap_chart()
+
+
 st.set_page_config(page_title="AERO", layout="wide")
 st.markdown(STYLE, unsafe_allow_html=True)
 days = daily_batch()
@@ -1293,11 +1540,12 @@ st.markdown(
     f'<div><span class="pill">Lambda architecture</span><span class="pill">Spark · Kafka · Cassandra</span>{kibana}</div></div>',
     unsafe_allow_html=True,
 )
-overview, live, stream, history, anomalies, model = st.tabs(
-    ["Overview", "Live flights", "Replayed flights", "History", "Unusual days", "Delay prediction"])
+overview, live, stream, history, anomalies, model, system = st.tabs(
+    ["Overview", "Live flights", "Replayed flights", "History", "Unusual days", "Delay prediction", "System"])
 with overview:
     overview_tab(days)
 with live:
+    airport_status()
     live_tab()
 with stream:
     stream_tab()
@@ -1307,3 +1555,5 @@ with anomalies:
     anomaly_tab()
 with model:
     model_tab()
+with system:
+    system_tab(days)

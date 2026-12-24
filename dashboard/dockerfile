@@ -6,6 +6,8 @@ WORKDIR /app
 COPY dashboard/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY ml/portable.py ml/portable.py
+COPY docs/cap/results.md docs/cap/results.md
+COPY docs/cluster/evidence/mapreduce_compare.json docs/cluster/evidence/mapreduce_compare.json
 COPY dashboard/app.py .
 
 EXPOSE 8501
