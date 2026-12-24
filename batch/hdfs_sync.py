@@ -7,8 +7,13 @@ ingested later would never reach HDFS. This fills the gap, month by month:
   2. for each local month whose manifest is missing there, send flights/YYYY_MM.parquet
      and then manifest/YYYY_MM.json through `hdfs dfs -put -` in the hdfs-client pod.
 
-The manifest goes last, so a month whose copy was cut off has no manifest in HDFS and is
-copied again on the next run; `hdfs dfs -put` itself writes to a ._COPYING_ file first.
+A month that batch/absorb.py built from the stream (manifest "source": "stream") counts as
+missing too: the stream gives a provisional copy within minutes, BTS publishes the official
+month two or three months later, and that copy then takes its place. absorb leaves a month whose
+manifest names another source alone, so the official copy stays.
+
+The manifest goes last, so a month whose copy was cut off has no manifest in HDFS (or still the
+stream one) and is copied again on the next run; `hdfs dfs -put` itself writes to a ._COPYING_ file first.
 The file is streamed through kubectl, which avoids the Windows path problems of kubectl cp.
 
 Runs on your own machine through kubectl, or with --in-cluster under spark-submit in a pod that
@@ -20,6 +25,7 @@ Usage:
 """
 
 import argparse
+import json
 import logging
 import os
 import subprocess
@@ -32,6 +38,8 @@ logger = logging.getLogger(__name__)
 KUBECTL = ["kubectl", "--context", "kind-aero", "-n", "aero"]
 CLIENT = "deploy/hdfs-client"
 HDFS_HISTORY = "/history"
+# What batch/absorb.py writes as "source" in the manifest of a month it built from the stream
+STREAM_SOURCE = "stream"
 
 
 def hdfs(*args, stdin=None, capture=True):
@@ -48,6 +56,28 @@ def hdfs_months():
     return {os.path.basename(line.strip())[:-5] for line in out.splitlines() if line.strip().endswith(".json")}
 
 
+def stream_months_in(text):
+    """Names like 2026_07 of the stream months among manifests printed one after another."""
+    decoder, months, i = json.JSONDecoder(), set(), 0
+    while True:
+        while i < len(text) and text[i].isspace():
+            i += 1
+        if i >= len(text):
+            return months
+        manifest, i = decoder.raw_decode(text, i)
+        if manifest.get("source") == STREAM_SOURCE:
+            months.add(f"{manifest['year']}_{manifest['month']:02d}")
+
+
+def hdfs_stream_months():
+    """Names of the months in HDFS that absorb built from the stream."""
+    try:
+        out = hdfs("-cat", f"{HDFS_HISTORY}/manifest/*.json").stdout
+    except subprocess.CalledProcessError:
+        return set()  # no manifest yet
+    return stream_months_in(out)
+
+
 def local_months(master):
     folder = os.path.join(master, "manifest")
     return {name[:-5] for name in os.listdir(folder) if name.endswith(".json")}
@@ -59,9 +89,13 @@ def put(local_path, hdfs_path):
 
 
 def sync(master, dry_run=False):
-    """Copy the missing months. Returns their names."""
-    missing = sorted(local_months(master) - hdfs_months())
+    """Copy the missing months, and those HDFS has only from the stream. Returns their names."""
+    local = local_months(master)
+    stream = local & hdfs_stream_months()
+    missing = sorted((local - hdfs_months()) | stream)
     logger.info("%d months missing in HDFS%s", len(missing), f": {missing[:12]}..." if missing else "")
+    if stream:
+        logger.info("%d of them are there from the stream only, replaced by BTS: %s", len(stream), sorted(stream))
     if dry_run or not missing:
         return missing
     hdfs("-mkdir", "-p", f"{HDFS_HISTORY}/flights", f"{HDFS_HISTORY}/manifest")
@@ -86,8 +120,23 @@ def sync_in_cluster(spark, masters, target=fs.HDFS + HDFS_HISTORY):
     def present():
         return {n[:-5] for n in fs.list_names(spark, fs.join(target, "manifest")) if n.endswith(".json")}
 
-    missing = sorted(set(wanted) - present())
+    def from_stream():
+        """The wanted months that target has only as absorb built them from the stream."""
+        if not present():
+            return set()
+        from pyspark.sql import functions as F
+
+        manifests = spark.read.option("wholetext", True).text(fs.join(target, "manifest", "*.json"))
+        rows = manifests.select(F.col("_metadata.file_name").alias("name"),
+                                F.get_json_object("value", "$.source").alias("source"))
+        stream = {r["name"][:-5] for r in rows.filter(F.col("source") == STREAM_SOURCE).collect()}
+        return stream & set(wanted)
+
+    stream = from_stream()
+    missing = sorted((set(wanted) - present()) | stream)
     logger.info("%d of %d months missing in %s", len(missing), len(wanted), target)
+    if stream:
+        logger.info("%d of them are there from the stream only, replaced by BTS: %s", len(stream), sorted(stream))
     for folder in ("flights", "manifest"):
         fs.makedirs(spark, fs.join(target, folder))
     for month in missing:
@@ -95,12 +144,12 @@ def sync_in_cluster(spark, masters, target=fs.HDFS + HDFS_HISTORY):
         if not os.path.exists(parquet):
             logger.warning("%s has a manifest but no Parquet file, skipped", month)
             continue
-        # The manifest goes last, as in sync()
+        # The manifest goes last, as in sync(): until it does, a stream month still says stream
         fs.upload(spark, parquet, fs.join(target, "flights", f"{month}.parquet"))
         fs.upload(spark, os.path.join(wanted[month], "manifest", f"{month}.json"),
                   fs.join(target, "manifest", f"{month}.json"))
         logger.info("%s copied", month)
-    left = sorted(set(wanted) - present())
+    left = sorted((set(wanted) - present()) | from_stream())
     if left:
         raise RuntimeError(f"{len(left)} months are not in {target}: {left[:10]}")
     return missing
